@@ -90,9 +90,116 @@ inline RowSegments split_row_segments(
     return out;
 }
 
+/* Distance between stacked rows, as a multiple of the font size. Glyphs only fill
+ * about three quarters of an em, so "tight" still keeps lines clearly apart
+ * while "loose" is the original, airy look. */
+constexpr unsigned kSpacingTight = 0;
+constexpr unsigned kSpacingNormal = 1;
+constexpr unsigned kSpacingLoose = 2;
+
+inline float line_pitch_factor(unsigned spacing) noexcept {
+    return spacing == kSpacingTight ? 1.04f : spacing == kSpacingLoose ? 1.30f : 1.12f;
+}
+
+inline float line_pitch(int font_px, unsigned spacing = kSpacingNormal) noexcept {
+    return static_cast<float>(font_px) * line_pitch_factor(spacing);
+}
+
 /* Gap between the readings of one row; roughly one space character. */
 inline float intra_row_gap(int font_px) noexcept {
-    return static_cast<float>(font_px) * 0.30f;
+    return static_cast<float>(font_px) * 0.24f;
+}
+
+/*
+ * Table layouts (grid and PC card). Every row is a group of cells; the cell at
+ * position k of a row belongs to column k, and a column is as wide as its widest
+ * cell. Labels hug the left edge of their column. Values hug the right edge, so
+ * digits line up and a number gaining a digit grows leftwards instead of pushing
+ * its neighbours around.
+ */
+constexpr std::size_t kMaxTableColumns = 8;
+constexpr float kBigFontScale = 1.6f;
+
+inline int table_cell_font_px(int base_font_px, bool big) noexcept {
+    return big ? static_cast<int>(static_cast<float>(base_font_px) * kBigFontScale + 0.5f)
+               : base_font_px;
+}
+
+struct TableCellIn {
+    float slot{};      /* reserved (high-water) width */
+    float current{};   /* width of the text right now; 0 when unknown */
+    float height{};    /* line height of this cell's font */
+    bool right{};      /* values hug the right edge of their column */
+};
+
+struct TableCellOut {
+    float x{};
+    float y{};
+};
+
+struct TableExtent {
+    float width{};
+    float height{};
+};
+
+/* Positions are relative to the table's top-left corner. */
+inline TableExtent layout_table(
+    const TableCellIn* cells,
+    const std::size_t* group_first,
+    const std::size_t* group_count,
+    std::size_t groups,
+    float column_gap,
+    float row_gap,
+    TableCellOut* out) noexcept {
+
+    TableExtent extent;
+    if (!cells || !group_first || !group_count || !out || groups == 0)
+        return extent;
+
+    float column_width[kMaxTableColumns]{};
+    float column_x[kMaxTableColumns]{};
+    std::size_t columns = 0;
+    for (std::size_t g = 0; g < groups; ++g) {
+        for (std::size_t k = 0; k < group_count[g]; ++k) {
+            const std::size_t col = k < kMaxTableColumns ? k : kMaxTableColumns - 1;
+            const float w = cells[group_first[g] + k].slot;
+            if (w > column_width[col])
+                column_width[col] = w;
+            if (col + 1 > columns)
+                columns = col + 1;
+        }
+    }
+    float x = 0.0f;
+    for (std::size_t c = 0; c < columns; ++c) {
+        column_x[c] = x;
+        x += column_width[c] + (c + 1 < columns ? column_gap : 0.0f);
+    }
+    extent.width = x;
+
+    float y = 0.0f;
+    for (std::size_t g = 0; g < groups; ++g) {
+        float row_height = 0.0f;
+        for (std::size_t k = 0; k < group_count[g]; ++k) {
+            const float h = cells[group_first[g] + k].height;
+            if (h > row_height)
+                row_height = h;
+        }
+        for (std::size_t k = 0; k < group_count[g]; ++k) {
+            const std::size_t col = k < kMaxTableColumns ? k : kMaxTableColumns - 1;
+            const TableCellIn& cell = cells[group_first[g] + k];
+            float cx = column_x[col];
+            if (cell.right) {
+                const float w = cell.current > 0.0f ? cell.current : cell.slot;
+                const float shift = column_width[col] - w;
+                cx += shift > 0.0f ? shift : 0.0f;
+            }
+            /* Bottoms line up, so a large number shares its row's baseline. */
+            out[group_first[g] + k] = TableCellOut{cx, y + (row_height - cell.height)};
+        }
+        y += row_height + (g + 1 < groups ? row_gap : 0.0f);
+    }
+    extent.height = y;
+    return extent;
 }
 
 /* Resolve a right-anchored row from its reserved slot width. Invalid geometry
@@ -124,10 +231,25 @@ public:
         signatures_.fill(0u);
         initialized_.fill(false);
         measured_.fill(false);
+        current_peak_.fill(0.0f);
+        previous_peak_.fill(0.0f);
+        window_start_.fill(0u);
+    }
+
+    /*
+     * How long a slot keeps room for a value it has not seen again. 0 (the
+     * default) keeps the widest value forever. With a window, a slot grows at
+     * once but only relaxes when no value in the last two windows needed the
+     * space, so one outlier ("CPU: 100%") cannot leave a wide gap for the rest
+     * of the session while values still never move back and forth.
+     */
+    void set_decay_window_ms(std::uint64_t window_ms) noexcept {
+        decay_window_ms_ = window_ms;
     }
 
     /* A width that PUI really reported. It replaces any earlier estimate. */
-    float reserve(std::size_t index, std::uint32_t signature, float measured) noexcept {
+    float reserve(std::size_t index, std::uint32_t signature, float measured,
+                  std::uint64_t now_ms = 0) noexcept {
         if (index >= Count)
             return 0.0f;
         const bool valid = std::isfinite(measured) && measured > 0.0f;
@@ -136,12 +258,24 @@ public:
             signatures_[index] = signature;
             widths_[index] = valid ? measured : 0.0f;
             measured_[index] = valid;
+            current_peak_[index] = valid ? measured : 0.0f;
+            previous_peak_[index] = 0.0f;
+            window_start_[index] = now_ms;
         } else if (valid && !measured_[index]) {
             /* First real value: drop whatever the estimate had reserved. */
             widths_[index] = measured;
             measured_[index] = true;
-        } else if (valid && measured > widths_[index]) {
-            widths_[index] = measured;
+            current_peak_[index] = measured;
+            previous_peak_[index] = 0.0f;
+            window_start_[index] = now_ms;
+        } else if (valid) {
+            roll_window(index, now_ms);
+            if (measured > current_peak_[index])
+                current_peak_[index] = measured;
+            const float peak = previous_peak_[index] > current_peak_[index]
+                ? previous_peak_[index] : current_peak_[index];
+            widths_[index] = decay_window_ms_ ? peak
+                                              : (peak > widths_[index] ? peak : widths_[index]);
         }
         return widths_[index];
     }
@@ -173,6 +307,10 @@ public:
             return;
         for (float& width : widths_)
             width *= factor;
+        for (float& peak : current_peak_)
+            peak *= factor;
+        for (float& peak : previous_peak_)
+            peak *= factor;
     }
 
     float get(std::size_t index) const noexcept {
@@ -180,6 +318,25 @@ public:
     }
 
 private:
+    void roll_window(std::size_t index, std::uint64_t now_ms) noexcept {
+        if (!decay_window_ms_ || now_ms < window_start_[index])
+            return;
+        const std::uint64_t elapsed = now_ms - window_start_[index];
+        if (elapsed >= 2 * decay_window_ms_) {
+            previous_peak_[index] = 0.0f;
+            current_peak_[index] = 0.0f;
+            window_start_[index] = now_ms;
+        } else if (elapsed >= decay_window_ms_) {
+            previous_peak_[index] = current_peak_[index];
+            current_peak_[index] = 0.0f;
+            window_start_[index] = now_ms;
+        }
+    }
+
+    std::uint64_t decay_window_ms_{0};
+    std::array<float, Count> current_peak_{};
+    std::array<float, Count> previous_peak_{};
+    std::array<std::uint64_t, Count> window_start_{};
     std::array<float, Count> widths_{};
     std::array<std::uint32_t, Count> signatures_{};
     std::array<bool, Count> initialized_{};

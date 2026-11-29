@@ -901,6 +901,287 @@ static void test_overlay_format_and_compact_groups(void)
           "upgrade migration should add compact format without replacing the existing config");
 }
 
+
+/* ---- table layouts (grid / PC card) --------------------------------------- */
+static int tcells(const char *row)
+{
+    if (!row[0])
+        return 0;
+    int n = 1;
+    for (const char *c = row; *c; ++c)
+        if (*c == PREFBAR_CELL_SEP)
+            ++n;
+    return n;
+}
+
+/* Copies cell k's text (style byte stripped) to out and returns its style, or 0. */
+static int tcell(const char *row, int k, char *out, size_t out_size)
+{
+    const char *c = row;
+    for (int i = 0; i < k && c; ++i) {
+        c = strchr(c, PREFBAR_CELL_SEP);
+        if (c)
+            ++c;
+    }
+    out[0] = '\0';
+    if (!c)
+        return -1;
+    int style = 0;
+    if (prefbar_is_style_byte((unsigned char)*c)) {
+        style = (unsigned char)*c;
+        ++c;
+    }
+    size_t len = strcspn(c, "\t");
+    if (len >= out_size)
+        len = out_size - 1;
+    memcpy(out, c, len);
+    out[len] = '\0';
+    return style;
+}
+
+static int tcell_is(const char *row, int k, int style, const char *text)
+{
+    char buf[PREFBAR_ROW_LEN];
+    const int st = tcell(row, k, buf, sizeof buf);
+    return st == style && strcmp(buf, text) == 0;
+}
+
+static void table_fixture(config_t *cfg, report_t *rep, sensors_t *sens, int pc)
+{
+    memset(rep, 0, sizeof *rep);
+    memset(sens, 0, sizeof *sens);
+    reset("sensors=1\n");
+    load_config(cfg);
+    cfg->overlay_format = pc ? PREFBAR_OVERLAY_FORMAT_PC : PREFBAR_OVERLAY_FORMAT_GRID;
+    rep->fps = 60.0; rep->avg_ms = 16.6; rep->low1_fps = 55.2;
+    sens->have_cpu = 1; sens->cpu_avg = 45.0;
+    sens->have_cpu_temp = 1; sens->cpu_temp = 62;
+    sens->have_cpu_clock = 1; sens->cpu_clock_mhz = 3500;
+    sens->have_soc_temp = 1; sens->soc_temp = 70;
+    sens->have_gpu_clock = 1; sens->gpu_clock_mhz = 2230;
+    sens->have_ram = 1; sens->ram_used_mb = 7800; sens->ram_total_mb = 12000;
+    sens->have_vram = 1; sens->vram_pct = 61.0;
+    sens->have_fan = 1; sens->fan = 40;
+    sens->have_power = 1; sens->power_w = 180.0;
+    sens->m2_temp_api_present = 1; sens->have_m2_temp = 1; sens->m2_temp = 41;
+}
+
+static void test_table_config_tokens(void)
+{
+    config_t cfg;
+    reset("overlay_format=grid\noverlay_spacing=loose\n");
+    CHECK(load_config(&cfg) == 1 && cfg.overlay_format == PREFBAR_OVERLAY_FORMAT_GRID &&
+              cfg.overlay_spacing == PREFBAR_SPACING_LOOSE,
+          "grid format and loose spacing should parse");
+    reset("overlay_format=pc\noverlay_spacing=normal\n");
+    CHECK(load_config(&cfg) == 1 && cfg.overlay_format == PREFBAR_OVERLAY_FORMAT_PC &&
+              cfg.overlay_spacing == PREFBAR_SPACING_NORMAL,
+          "pc format and normal spacing should parse");
+    reset("overlay_format=PC\noverlay_spacing=huge\n");
+    CHECK(load_config(&cfg) == 1 && cfg.overlay_format == PREFBAR_OVERLAY_FORMAT_COMPACT &&
+              cfg.overlay_spacing == PREFBAR_SPACING_TIGHT,
+          "unknown tokens fall back to compact and tight");
+    reset("sensors=1\n");
+    CHECK(load_config(&cfg) == 1 && cfg.overlay_spacing == PREFBAR_SPACING_TIGHT,
+          "tight is the default row spacing");
+}
+
+static void test_grid_rows(void)
+{
+    config_t cfg; report_t rep; sensors_t sens;
+    char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN];
+    table_fixture(&cfg, &rep, &sens, 0);
+    int n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(n == 5, "grid sends frame, CPU, GPU, MEM and SYS rows, got %d", n);
+
+    CHECK(tcells(rows[0]) == 4 &&
+              tcell_is(rows[0], 0, PREFBAR_ST_LABEL, "FPS") &&
+              tcell_is(rows[0], 1, PREFBAR_ST_VALUE, "60.0") &&
+              tcell_is(rows[0], 2, PREFBAR_ST_VALUE, "16.6ms") &&
+              tcell_is(rows[0], 3, PREFBAR_ST_VALUE, "1%L 55.2"),
+          "grid frame row");
+    CHECK(tcells(rows[1]) == 4 &&
+              tcell_is(rows[1], 0, PREFBAR_ST_LABEL, "CPU") &&
+              tcell_is(rows[1], 1, PREFBAR_ST_VALUE, "45%") &&
+              tcell_is(rows[1], 2, PREFBAR_ST_VALUE, "62C") &&
+              tcell_is(rows[1], 3, PREFBAR_ST_VALUE, "3500MHz"),
+          "grid CPU row");
+    CHECK(tcells(rows[2]) == 3 &&
+              tcell_is(rows[2], 0, PREFBAR_ST_LABEL, "GPU") &&
+              tcell_is(rows[2], 1, PREFBAR_ST_VALUE, "70C") &&
+              tcell_is(rows[2], 2, PREFBAR_ST_VALUE, "2230MHz"),
+          "grid GPU row");
+    CHECK(tcells(rows[3]) == 3 &&
+              tcell_is(rows[3], 0, PREFBAR_ST_LABEL, "MEM") &&
+              tcell_is(rows[3], 1, PREFBAR_ST_VALUE, "7.6/11.7G") &&
+              tcell_is(rows[3], 2, PREFBAR_ST_VALUE, "VRAM 61%"),
+          "grid memory row");
+    CHECK(tcells(rows[4]) == 4 &&
+              tcell_is(rows[4], 0, PREFBAR_ST_LABEL, "SYS") &&
+              tcell_is(rows[4], 1, PREFBAR_ST_VALUE, "FAN 40%") &&
+              tcell_is(rows[4], 2, PREFBAR_ST_VALUE, "PWR 180W") &&
+              tcell_is(rows[4], 3, PREFBAR_ST_VALUE, "M.2 41C"),
+          "grid system row");
+
+    /* The grid is neutral: no value carries a warning colour, whatever it reads. */
+    rep.fps = 12.0; sens.cpu_avg = 99.0; sens.soc_temp = 99;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    for (int i = 0; i < n; ++i)
+        for (int k = 0; k < tcells(rows[i]); ++k) {
+            char b[PREFBAR_ROW_LEN];
+            const int st = tcell(rows[i], k, b, sizeof b);
+            CHECK(st == PREFBAR_ST_LABEL || st == PREFBAR_ST_VALUE,
+                  "grid cell %d.%d must stay neutral (style 0x%02x)", i, k, st);
+        }
+
+    /* Disabled and unavailable metrics never leave empty rows or cells. */
+    cfg.show_frametime = 0; cfg.show_1percent_low = 0; cfg.show_cpu_clock = 0;
+    cfg.show_gpu_clock = 0; cfg.show_ram = 0; cfg.show_vram = 0;
+    cfg.show_fan_duty = 0; cfg.show_power = 0; cfg.show_m2_temp = 0;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(n == 3 && tcells(rows[0]) == 2 && tcells(rows[1]) == 3 && tcells(rows[2]) == 2,
+          "disabled metrics must not leave blank rows or cells (n=%d)", n);
+
+    cfg.sensors = 0; cfg.show_fps = 0;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(n == 1 && rows[0][0] == '\0', "all-disabled grid sends one clearing row");
+}
+
+static void test_pc_rows_are_colour_coded(void)
+{
+    config_t cfg; report_t rep; sensors_t sens;
+    char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN];
+    table_fixture(&cfg, &rep, &sens, 1);
+    int n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(n == 5, "PC card keeps the same five rows, got %d", n);
+
+    CHECK(tcells(rows[0]) == 4 &&
+              tcell_is(rows[0], 0, PREFBAR_ST_BIG_GOOD, "60") &&
+              tcell_is(rows[0], 1, PREFBAR_ST_FRAME, "FPS") &&
+              tcell_is(rows[0], 2, PREFBAR_ST_VALUE, "16.6ms") &&
+              tcell_is(rows[0], 3, PREFBAR_ST_VALUE, "1%L 55.2"),
+          "PC frame row leads with a big, healthy frame rate");
+    CHECK(tcell_is(rows[1], 0, PREFBAR_ST_CPU, "CPU") &&
+              tcell_is(rows[1], 1, PREFBAR_ST_GOOD, "45%") &&
+              tcell_is(rows[1], 2, PREFBAR_ST_GOOD, "62C") &&
+              tcell_is(rows[1], 3, PREFBAR_ST_VALUE, "3500MHz"),
+          "CPU labels are coloured by category, values by health, clocks are neutral");
+    CHECK(tcell_is(rows[2], 0, PREFBAR_ST_GPU, "GPU") &&
+              tcell_is(rows[3], 0, PREFBAR_ST_MEM, "MEM") &&
+              tcell_is(rows[4], 0, PREFBAR_ST_SYS, "SYS"),
+          "each category has its own label colour");
+
+    /* every threshold band, in both directions */
+    rep.fps = 40.0;  n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[0], 0, PREFBAR_ST_BIG_WARN, "40"), "40 fps is a warning");
+    rep.fps = 20.0;  n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[0], 0, PREFBAR_ST_BIG_HOT, "20"), "20 fps is critical");
+    rep.fps = 55.0;  n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[0], 0, PREFBAR_ST_BIG_GOOD, "55"), "55 fps is the healthy boundary");
+
+    sens.cpu_avg = 75.0; sens.cpu_temp = 80;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[1], 1, PREFBAR_ST_WARN, "75%") && tcell_is(rows[1], 2, PREFBAR_ST_WARN, "80C"),
+          "busy and warm CPU is a warning");
+    sens.cpu_avg = 97.0; sens.cpu_temp = 92; sens.soc_temp = 91;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[1], 1, PREFBAR_ST_HOT, "97%") && tcell_is(rows[1], 2, PREFBAR_ST_HOT, "92C") &&
+              tcell_is(rows[2], 1, PREFBAR_ST_HOT, "91C"),
+          "overloaded and hot readings are critical");
+
+    sens.ram_used_mb = 11500; sens.vram_pct = 75.0; sens.fan = 95;
+    sens.m2_temp = 60;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[3], 1, PREFBAR_ST_HOT, "11.2/11.7G") &&
+              tcell_is(rows[3], 2, PREFBAR_ST_WARN, "VRAM 75%") &&
+              tcell_is(rows[4], 1, PREFBAR_ST_HOT, "FAN 95%") &&
+              tcell_is(rows[4], 3, PREFBAR_ST_WARN, "M.2 60C"),
+          "memory, fan and SSD use their own bands");
+    sens.m2_temp = 41;
+
+    /* idle: no colour judgement on a frame rate that does not exist */
+    rep.idle = 1;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[0], 0, PREFBAR_ST_BIG_VALUE, "--") && tcell_is(rows[0], 2, PREFBAR_ST_VALUE, "--"),
+          "idle frame rate is neutral");
+    rep.idle = 0;
+
+    /* SoC wording keeps the clock first, like the compact layout */
+    cfg.gpu_temp_label_soc = 1;
+    sens.soc_temp = 70; sens.cpu_avg = 45.0; sens.cpu_temp = 62;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[2], 1, PREFBAR_ST_VALUE, "2230MHz") && tcell_is(rows[2], 2, PREFBAR_ST_GOOD, "SoC 70C") ,
+          "SoC label mode");
+    cfg.gpu_temp_label_soc = 0;
+
+    /* FPS off: the frame row starts with a plain label instead of a big number */
+    cfg.show_fps = 0;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[0], 0, PREFBAR_ST_FRAME, "FRAME") && tcell_is(rows[0], 1, PREFBAR_ST_VALUE, "16.6ms"),
+          "frame row without FPS");
+    cfg.show_fps = 1;
+
+    /* debug rows stay readable in a table: one dim, left-aligned cell */
+    cfg.ov_mode = 1;
+    for (int i = 0; i < NCORES; ++i) { sens.core_ok[i] = 1; sens.core[i] = 10.0f + i; }
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcells(rows[n - 1]) == 1 && rows[n - 1][0] == PREFBAR_ST_LABEL &&
+              strncmp(rows[n - 1] + 1, "cores:", 6) == 0,
+          "debug rows are a single label-styled cell in table layouts");
+    cfg.ov_mode = 0;
+
+    /* nothing may overflow a row or smuggle in other control characters */
+    for (int i = 0; i < n; ++i)
+        for (const char *c = rows[i]; *c; ++c) {
+            const unsigned char u = (unsigned char)*c;
+            CHECK((u >= 0x20 && u <= 0x7e) || u == PREFBAR_CELL_SEP || prefbar_is_style_byte(u),
+                  "row %d contains an unexpected byte 0x%02x", i, u);
+        }
+}
+
+static void test_table_layout_reaches_the_wire(void)
+{
+    config_t cfg; report_t rep; sensors_t sens;
+    char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN];
+    table_fixture(&cfg, &rep, &sens, 1);
+    cfg.overlay = 1;
+    cfg.overlay_horizontal = 1;   /* must be ignored: the PC card is vertical */
+    cfg.overlay_spacing = PREFBAR_SPACING_LOOSE;
+    int n = build_rows(&cfg, &rep, &sens, rows);
+
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(PREFBAR_WIRE_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (rx < 0 || bind(rx, (struct sockaddr *)&a, sizeof a) != 0) {
+        printf("  (skipped wire check: cannot bind loopback port %u)\n", (unsigned)PREFBAR_WIRE_PORT);
+        if (rx >= 0) close(rx);
+        return;
+    }
+    overlay_send(&cfg, rows, n);
+    prefbar_wire_t p;
+    struct timeval tv = {1, 0};
+    setsockopt(rx, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ssize_t got = recv(rx, &p, sizeof p, 0);
+    CHECK(got == (ssize_t)sizeof p && prefbar_wire_valid(&p, (size_t)got),
+          "a PC card packet must pass wire validation even with horizontal requested");
+    CHECK(p.layout == PREFBAR_LAYOUT_PC && p.spacing == PREFBAR_SPACING_LOOSE &&
+              !(p.flags & PREFBAR_WIRE_FLAG_HORIZONTAL),
+          "layout and spacing travel to the renderer; horizontal is dropped for table layouts");
+    CHECK(p.text[0][0] == PREFBAR_ST_BIG_GOOD, "style bytes survive the wire");
+
+    cfg.overlay_format = PREFBAR_OVERLAY_FORMAT_COMPACT;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    overlay_send(&cfg, rows, n);
+    got = recv(rx, &p, sizeof p, 0);
+    CHECK(got == (ssize_t)sizeof p && prefbar_wire_valid(&p, (size_t)got) &&
+              p.layout == PREFBAR_LAYOUT_TEXT && (p.flags & PREFBAR_WIRE_FLAG_HORIZONTAL),
+          "text layouts still send horizontal bars");
+    close(rx);
+}
+
 static void test_clock_sensor_and_row(void)
 {
     reset("show_cpu_clock=1\nshow_gpu_clock=1\n");
@@ -1180,6 +1461,10 @@ int main(void)
     test_horizontal_align_config();
     test_compact_overlay_rows();
     test_overlay_format_and_compact_groups();
+    test_table_config_tokens();
+    test_grid_rows();
+    test_pc_rows_are_colour_coded();
+    test_table_layout_reaches_the_wire();
     test_clock_sensor_and_row();
     test_m2_sensor_and_row();
     test_power_sensor_and_row();

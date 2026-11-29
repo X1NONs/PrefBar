@@ -111,6 +111,10 @@ def main() -> int:
             "per-reading cell layout marker missing from renderer",
         ),
         (
+            b"id_prefbar_accent" in renderer,
+            "PC card accent strip missing from renderer",
+        ),
+        (
             b"/dev/icc_fan" in controller and
             b"fan_target_temperature" in controller and
             b"fan: target applied" in controller,

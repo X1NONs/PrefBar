@@ -27,11 +27,11 @@ static prefbar_wire_t good(void)
 int main(void)
 {
     prefbar_wire_t p;
-    CHECK(sizeof(prefbar_wire_t) == 1487);
-    CHECK(offsetof(prefbar_wire_t, text) == 47);
+    CHECK(sizeof(prefbar_wire_t) == 1489);
+    CHECK(offsetof(prefbar_wire_t, text) == 49);
     p = good(); { unsigned char b[4]; memcpy(b, &p.magic, 4); CHECK(!memcmp(b, "PBAR", 4)); }
     p = good(); CHECK(prefbar_wire_valid(&p, sizeof p) == 1);
-    CHECK(offsetof(prefbar_wire_t, text) == 47);
+    CHECK(offsetof(prefbar_wire_t, text) == 49);
     CHECK(prefbar_wire_valid(NULL, sizeof p) == 0);
     p = good(); CHECK(prefbar_wire_valid(&p, sizeof p - 1) == 0);      /* length mismatch */
     p = good(); p.magic ^= 1;          CHECK(!prefbar_wire_valid(&p, sizeof p));
@@ -72,9 +72,52 @@ int main(void)
     p = good(); p.a = -0.01f;          CHECK(!prefbar_wire_valid(&p, sizeof p));
     p = good(); p.a = 1.01f;           CHECK(!prefbar_wire_valid(&p, sizeof p));
     p = good(); p.a = NAN;             CHECK(!prefbar_wire_valid(&p, sizeof p));
-    CHECK(PREFBAR_WIRE_VERSION == 7u);
+    p = good(); p.layout = PREFBAR_LAYOUT_GRID; CHECK(prefbar_wire_valid(&p, sizeof p));
+    p = good(); p.layout = PREFBAR_LAYOUT_PC;   CHECK(prefbar_wire_valid(&p, sizeof p));
+    p = good(); p.layout = PREFBAR_LAYOUT_MAX + 1; CHECK(!prefbar_wire_valid(&p, sizeof p));
+    p = good(); p.spacing = PREFBAR_SPACING_TIGHT;  CHECK(prefbar_wire_valid(&p, sizeof p));
+    p = good(); p.spacing = PREFBAR_SPACING_LOOSE;  CHECK(prefbar_wire_valid(&p, sizeof p));
+    p = good(); p.spacing = PREFBAR_SPACING_MAX + 1; CHECK(!prefbar_wire_valid(&p, sizeof p));
+    p = good(); p.layout = PREFBAR_LAYOUT_PC; p.flags = PREFBAR_WIRE_FLAG_HORIZONTAL;
+    CHECK(!prefbar_wire_valid(&p, sizeof p)); /* table layouts are vertical cards */
+    p = good(); p.layout = PREFBAR_LAYOUT_GRID; p.flags = PREFBAR_WIRE_FLAG_TEXT_SHADOW;
+    CHECK(prefbar_wire_valid(&p, sizeof p));
+
+    /* sanitizer: text layouts blank every control byte, table layouts keep cells */
+    {
+        char row[32];
+        snprintf(row, sizeof row, "A%cB%c%cC", PREFBAR_CELL_SEP, PREFBAR_ST_GOOD, 0x01);
+        prefbar_sanitize_row(row, sizeof row, 0);
+        CHECK(!strcmp(row, "A B  C"));
+        snprintf(row, sizeof row, "A%cB%c%cC", PREFBAR_CELL_SEP, PREFBAR_ST_GOOD, 0x01);
+        prefbar_sanitize_row(row, sizeof row, 1);
+        CHECK(row[1] == PREFBAR_CELL_SEP && row[3] == PREFBAR_ST_GOOD && row[4] == ' ');
+        memset(row, 'x', sizeof row);
+        prefbar_sanitize_row(row, sizeof row, 1);
+        CHECK(row[sizeof row - 1] == '\0');          /* always terminated */
+        row[0] = (char)0xC3; row[1] = '\0';
+        prefbar_sanitize_row(row, sizeof row, 1);
+        CHECK(row[0] == ' ');                          /* non-ASCII is never kept */
+    }
+
+    /* thresholds: monotone, and fps is the one metric where higher is better */
+    CHECK(prefbar_level_load(10) == PREFBAR_LEVEL_GOOD && prefbar_level_load(75) == PREFBAR_LEVEL_WARN &&
+          prefbar_level_load(95) == PREFBAR_LEVEL_HOT);
+    CHECK(prefbar_level_temp(74) == PREFBAR_LEVEL_GOOD && prefbar_level_temp(75) == PREFBAR_LEVEL_WARN &&
+          prefbar_level_temp(89) == PREFBAR_LEVEL_WARN && prefbar_level_temp(90) == PREFBAR_LEVEL_HOT);
+    CHECK(prefbar_level_ssd_temp(50) == PREFBAR_LEVEL_GOOD && prefbar_level_ssd_temp(60) == PREFBAR_LEVEL_WARN &&
+          prefbar_level_ssd_temp(75) == PREFBAR_LEVEL_HOT);
+    CHECK(prefbar_level_fps(60) == PREFBAR_LEVEL_GOOD && prefbar_level_fps(40) == PREFBAR_LEVEL_WARN &&
+          prefbar_level_fps(20) == PREFBAR_LEVEL_HOT);
+    CHECK(prefbar_style_for_level(PREFBAR_LEVEL_HOT, 0) == PREFBAR_ST_HOT &&
+          prefbar_style_for_level(PREFBAR_LEVEL_GOOD, 1) == PREFBAR_ST_BIG_GOOD);
+    CHECK(prefbar_style_is_big(PREFBAR_ST_BIG_WARN) && !prefbar_style_is_big(PREFBAR_ST_WARN));
+    CHECK(prefbar_style_is_label(PREFBAR_ST_CPU) && prefbar_style_is_label(PREFBAR_ST_LABEL) &&
+          !prefbar_style_is_label(PREFBAR_ST_VALUE) && !prefbar_style_is_label(PREFBAR_ST_UNIT));
+    CHECK(PREFBAR_STYLE_FIRST == 0x11 && PREFBAR_STYLE_LAST == 0x1f);
+    CHECK(PREFBAR_WIRE_VERSION == 8u);
     CHECK(PREFBAR_ROWS == 15);
-    CHECK(sizeof(prefbar_wire_t) == 1487u);
+    CHECK(sizeof(prefbar_wire_t) == 1489u);
     printf(fails ? "PrefBar wire selftest: %d FAILED\n" : "PrefBar wire selftest: all passed\n", fails);
     return fails != 0;
 }

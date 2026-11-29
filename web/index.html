@@ -127,13 +127,34 @@
     .scene-shade { position: absolute; z-index: 1; inset: 0; background: linear-gradient(90deg, rgba(0,0,0,.22), transparent 65%), linear-gradient(0deg, rgba(0,0,0,.20), transparent 58%); }
     
     
-    .overlay-sample { position: absolute; z-index: 2; display: flex; flex-direction: column; align-items: flex-start; gap: 0; width: max-content; max-width: 96%; color: var(--sample-color, #f2f2f2); font: 400 var(--sample-font, 9px)/1.3 Arial, Helvetica, sans-serif; letter-spacing: 0; text-shadow: 0 1px 2px rgba(0,0,0,.95), 0 0 4px rgba(0,0,0,.72); white-space: nowrap; }
+    .overlay-sample { position: absolute; z-index: 2; display: flex; flex-direction: column; align-items: flex-start; gap: 0; width: max-content; max-width: 96%; color: var(--sample-color, #f2f2f2); font: 400 var(--sample-font, 9px)/var(--sample-line, 1.12) Arial, Helvetica, sans-serif; letter-spacing: 0; text-shadow: 0 1px 2px rgba(0,0,0,.95), 0 0 4px rgba(0,0,0,.72); white-space: nowrap; }
     .overlay-sample.horizontal { flex-direction: row; align-items: flex-start; flex-wrap: nowrap; gap: 0 var(--sample-gap, 10px); width: max-content; max-width: 96%; }
     .overlay-sample.align-center { transform: translateX(-50%); }
     .overlay-sample.align-right { transform: translateX(-100%); }
     .overlay-sample.vertical-right { align-items: flex-end; transform: translateX(-100%); }
     .overlay-line { display: block; white-space: nowrap; }
     .overlay-sample.hidden { display: none; }
+    /* Grid and PC card: cells line up in columns; values hug the right edge. */
+    .overlay-sample.table { display: grid; grid-template-columns: repeat(var(--cols, 4), auto); column-gap: var(--table-gap, 14px); row-gap: var(--table-row-gap, 0px); align-items: end; }
+    .overlay-sample .tc { opacity: var(--text-alpha, 1); }
+    .overlay-sample .tc.right { justify-self: end; text-align: right; }
+    .overlay-sample .tc.left { justify-self: start; }
+    .overlay-sample .tc.dim { opacity: calc(var(--text-alpha, 1) * .62); }
+    .overlay-sample .tc.big { font-size: 1.6em; line-height: 1; font-weight: 600; }
+    .overlay-sample.pc .tc.value { color: #F4F7FC; }
+    .overlay-sample.pc .tc.dim { color: #9EA8BA; opacity: var(--text-alpha, 1); }
+    .overlay-sample.pc .tc.good { color: #6BE585; }
+    .overlay-sample.pc .tc.warn { color: #FFC747; }
+    .overlay-sample.pc .tc.hot { color: #FF5C57; }
+    .overlay-sample.pc .tc.cpu { color: #73B3FF; }
+    .overlay-sample.pc .tc.gpu { color: #61E6BD; }
+    .overlay-sample.pc .tc.mem { color: #C799FF; }
+    .overlay-sample.pc .tc.sys { color: #FFA861; }
+    .overlay-sample.pc .tc.frame { color: #B8C2D1; }
+    .overlay-sample.pc.has-bg { border-left: 4px solid #6B8CFF; }
+    .field.locked { opacity: .42; pointer-events: none; }
+    .lock-note { display: none; margin-top: 6px; font-size: 11px; color: #8fa0af; }
+    .lock-note.show { display: block; }
     .overlay-empty { color: rgba(255,255,255,.65); font: 600 8px/1.3 ui-sans-serif, system-ui, sans-serif; white-space: normal; }
     .preview-meta { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 0; padding: 0 12px 14px; border-top: 1px solid #263342; }
     .meta-box { padding: 10px 7px 3px; border: 0; background: transparent; border-radius: 0; }
@@ -322,7 +343,8 @@
                     <div class="field"><div class="field-label"><label for="text_opacity">Text opacity</label><span class="hint">0–100%</span></div><div class="range-wrap"><input id="text_opacity" type="range" min="0" max="100" step="1" value="100" aria-label="Text opacity"><div class="range-number"><input id="text_opacity_value" type="number" min="0" max="100" step="1" value="100" inputmode="numeric" aria-label="Text opacity percentage"><span aria-hidden="true">%</span></div></div></div>
                     <div class="field full"><div class="toggle-row" style="padding:0;border:0;min-height:36px"><div class="toggle-copy"><div class="toggle-name">Black background</div><div class="toggle-help">Show one shared black panel behind the overlay rows.</div></div><label class="switch"><input id="background_enabled" type="checkbox" checked><span class="track"></span></label></div></div>
                     <div class="field"><div class="field-label"><label for="background_opacity">Background opacity</label><span class="hint">0–100%</span></div><div class="range-wrap"><input id="background_opacity" type="range" min="0" max="100" step="1" value="70" aria-label="Background opacity"><div class="range-number"><input id="background_opacity_value" type="number" min="0" max="100" step="1" value="70" inputmode="numeric" aria-label="Background opacity percentage"><span aria-hidden="true">%</span></div></div></div>
-                    <div class="field"><div class="field-label">Overlay format</div><div class="segmented" data-setting="overlay_format" data-value="compact"><button class="selected" data-value="compact">Compact</button><button data-value="classic">Classic</button></div><div class="hint format-help" id="format-help">Groups related readings into category rows.</div></div>
+                    <div class="field"><div class="field-label">Overlay format</div><div class="segmented" data-setting="overlay_format" data-value="compact"><button class="selected" data-value="compact">Compact</button><button data-value="classic">Classic</button><button data-value="grid">Grid</button><button data-value="pc">PC</button></div><div class="hint format-help" id="format-help">Groups related readings into category rows.</div><div class="lock-note" id="lock-note">The PC layout uses its own colours, shadow and vertical card, so those settings are locked.</div></div>
+                    <div class="field" id="row-spacing-field"><div class="field-label">Row spacing</div><div class="segmented" data-setting="overlay_spacing" data-value="tight"><button class="selected" data-value="tight">Tight</button><button data-value="normal">Normal</button><button data-value="loose">Loose</button></div><div class="hint">Distance between stacked rows.</div></div>
                     <div class="field"><div class="field-label">Orientation</div><div class="segmented" data-setting="overlay_horizontal" data-value="0"><button class="selected" data-value="0">Vertical</button><button data-value="1">Horizontal</button></div></div>
                     <div class="field"><div class="field-label">Anchor position</div><select id="overlay_corner" class="select"><option value="0">Top-left</option><option value="1">Top-right</option><option value="2">Bottom-left</option><option value="3">Bottom-right</option></select><div class="hint">Right-side anchors apply to vertical layouts. Horizontal bars use the separate alignment control.</div></div>
                     <div class="field"><div class="field-label">Text shadow</div><div class="toggle-row" style="padding:0;border:0;min-height:36px"><span class="hint">Improve readability over gameplay.</span><label class="switch"><input id="text_shadow" type="checkbox" checked><span class="track"></span></label></div></div>
@@ -492,7 +514,7 @@
     const segmentedValue = (key) => document.querySelector(`[data-setting="${key}"] .selected`)?.dataset.value ?? '';
     const defaults = {
       overlay: true, text_color: '#F2F2F2', text_opacity: '100', background_enabled: true, background_opacity: '70', text_shadow: true, overlay_mode: '0', overlay_font: '26', overlay_corner: '0', overlay_x: '24', overlay_y: '24',
-      overlay_format: 'compact', overlay_horizontal: '0', overlay_horizontal_spacing: 'medium', overlay_horizontal_align: 'center',
+      overlay_format: 'compact', overlay_spacing: 'tight', overlay_horizontal: '0', overlay_horizontal_spacing: 'medium', overlay_horizontal_align: 'center',
       sensors: true, show_fps: true, show_frametime: true, show_1percent_low: true, show_cpu_usage: true, show_cpu_temp: true, show_cpu_clock: true,
       show_gpu_temp: true, gpu_temp_label: 'gpu', show_gpu_clock: true, show_fan_duty: true, show_ram: true, show_vram: true, show_power: true, show_m2_temp: true, m2_temp_label: 'm2',
       notifications: true, startup_notification: true, error_notifications: true, warning_notifications: false, debug_notifications: false, debug_notify: '1', notify_sec: '0',
@@ -505,7 +527,7 @@
     function readState() {
       const s = {};
       for (const [key, value] of Object.entries(defaults)) {
-        if (['overlay_format','overlay_horizontal','overlay_horizontal_spacing','overlay_horizontal_align'].includes(key)) s[key] = segmentedValue(key);
+        if (['overlay_format','overlay_spacing','overlay_horizontal','overlay_horizontal_spacing','overlay_horizontal_align'].includes(key)) s[key] = segmentedValue(key);
         else if (typeof value === 'boolean') s[key] = $(key)?.checked ?? value;
         else if (key === 'text_color') s[key] = $('text_color').value.trim().toUpperCase();
         else s[key] = $(key)?.value ?? value;
@@ -529,6 +551,59 @@
       $('toast').classList.add('show');
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => $('toast').classList.remove('show'), 3300);
+    }
+    // Table layouts (grid / PC card): rows of {t: text, c: classes}. Mirrors the
+    // cells the controller sends; the colours follow the same health bands.
+    function buildTablePreviewRows(s, pc) {
+      const rows = [];
+      const sensor = !!s.sensors;
+      const load = pct => pct < 70 ? 'good' : pct < 90 ? 'warn' : 'hot';
+      const temp = c => c < 75 ? 'good' : c < 90 ? 'warn' : 'hot';
+      const ssd = c => c < 55 ? 'good' : c < 70 ? 'warn' : 'hot';
+      const val = (t, level) => ({ t, c: `value right ${pc && level ? level : ''}`.trim() });
+      const lab = (t, cat) => ({ t, c: pc ? `left ${cat}` : 'left dim' });
+      const frame = [];
+      if (s.show_fps && pc) {
+        frame.push({ t: '59', c: 'right big good' }, { t: 'FPS', c: 'left frame' });
+      } else if (s.show_fps) {
+        frame.push({ t: 'FPS', c: 'left dim' }, val('59.9'));
+      } else if (s.show_frametime || s.show_1percent_low) {
+        frame.push(lab('FRAME', 'frame'));
+      }
+      if (s.show_frametime) frame.push(val('16.7ms'));
+      if (s.show_1percent_low) frame.push(val('1%L 55.0'));
+      if (frame.length) rows.push(frame);
+
+      const cpu = [];
+      if (sensor && s.show_cpu_usage) cpu.push(val('42%', load(42)));
+      if (sensor && s.show_cpu_temp) cpu.push(val('61C', temp(61)));
+      if (sensor && s.show_cpu_clock) cpu.push(val('3500MHz'));
+      if (cpu.length) rows.push([lab('CPU', 'cpu'), ...cpu]);
+
+      const gpu = [];
+      const soc = s.gpu_temp_label === 'soc';
+      const gTemp = sensor && s.show_gpu_temp ? val(soc ? 'SoC 78C' : '78C', temp(78)) : null;
+      const gClock = sensor && s.show_gpu_clock ? val('2230MHz') : null;
+      if (soc) { if (gClock) gpu.push(gClock); if (gTemp) gpu.push(gTemp); }
+      else { if (gTemp) gpu.push(gTemp); if (gClock) gpu.push(gClock); }
+      if (gpu.length) rows.push([lab('GPU', 'gpu'), ...gpu]);
+
+      const mem = [];
+      if (sensor && s.show_ram) mem.push(val('8.2/12.0G', load(68)));
+      if (sensor && s.show_vram) mem.push(val('VRAM 74%', load(74)));
+      if (mem.length) rows.push([lab('MEM', 'mem'), ...mem]);
+
+      const sys = [];
+      if (sensor && s.show_fan_duty) sys.push(val('FAN 44%', load(44)));
+      if (sensor && s.show_power) sys.push(val('PWR 118W'));
+      if (sensor && s.show_m2_temp) sys.push(val(`${s.m2_temp_label === 'ssd' ? 'SSD' : 'M.2'} 43C`, ssd(43)));
+      if (sys.length) rows.push([lab('SYS', 'sys'), ...sys]);
+
+      if (s.overlay_mode === '1' && sensor) {
+        if (s.show_cpu_usage) rows.push([{ t: 'cores: 58 42 61 38 55 32 17 11', c: 'left dim' }]);
+        rows.push([{ t: 'idle/dt: 0.12 0.18 0.09 0.21 0.16 0.28 0.34 0.41', c: 'left dim' }]);
+      }
+      return rows;
     }
     function buildPreviewRows(s) {
       // Classic keeps the original grouped overlay rows; Compact uses the newer category format.
@@ -607,26 +682,54 @@
       const screen = $('preview-screen');
       const sample = $('overlay-sample');
       $('font_value').textContent = `${s.overlay_font} px`;
-      $('meta-format').textContent = s.overlay_format === 'classic' ? 'Classic' : 'Compact';
-      $('format-help').textContent = s.overlay_format === 'classic'
-        ? 'Legacy grouped rows: frame metrics, CPU/GPU, fan, memory, and power.'
-        : 'Adds compact category labels and groups related readings.';
+      $('meta-format').textContent = { classic: 'Classic', grid: 'Grid', pc: 'PC' }[s.overlay_format] || 'Compact';
+      $('format-help').textContent = {
+        classic: 'Legacy grouped rows: frame metrics, CPU/GPU, fan, memory, and power.',
+        grid: 'Aligned columns: dim labels on the left, values lined up on the right.',
+        pc: 'PC-style card: colour-coded values, large FPS and an accent edge.'
+      }[s.overlay_format] || 'Adds compact category labels and groups related readings.';
       $('meta-orientation').textContent = s.overlay_horizontal === '1' ? 'Horizontal' : 'Vertical';
       $('meta-color').textContent = `${s.text_color} · ${s.text_opacity}%`;
       $('meta-font').textContent = `${s.overlay_font} px`;
 
       sample.replaceChildren();
-      const rows = buildPreviewRows(s);
-      // The native renderer sends one empty row to clear the old labels when
-      // every metric is disabled, so an empty preview must remain visually empty.
-      rows.forEach(row => {
-        const line = document.createElement('div');
-        line.className = 'overlay-line';
-        line.textContent = row;
-        sample.append(line);
-      });
+      const tableLayout = s.overlay_format === 'grid' || s.overlay_format === 'pc';
+      const pcLayout = s.overlay_format === 'pc';
+      sample.classList.toggle('table', tableLayout);
+      sample.classList.toggle('pc', pcLayout);
+      const lineFactor = { tight: 1.04, normal: 1.12, loose: 1.3 }[s.overlay_spacing] ?? 1.04;
+      sample.style.setProperty('--sample-line', String(pcLayout ? 1.12 : lineFactor));
+      let rows;
+      if (tableLayout) {
+        rows = buildTablePreviewRows(s, pcLayout);
+        const columns = Math.max(1, ...rows.map(r => r.length));
+        sample.style.setProperty('--cols', String(columns));
+        rows.forEach(cells => {
+          cells.forEach(spec => {
+            const cell = document.createElement('span');
+            cell.className = `tc ${spec.c}`;
+            cell.textContent = spec.t;
+            // a lone cell (such as a debug line) spans the whole row
+            if (cells.length === 1 && columns > 1) cell.style.gridColumn = `1 / span ${columns}`;
+            sample.append(cell);
+          });
+          // pad short rows so the next row starts on a fresh grid line
+          for (let i = cells.length; i < columns && cells.length > 1; i++) sample.append(document.createElement('span'));
+        });
+      } else {
+        rows = buildPreviewRows(s);
+        // The native renderer sends one empty row to clear the old labels when
+        // every metric is disabled, so an empty preview must remain visually empty.
+        rows.forEach(row => {
+          const line = document.createElement('div');
+          line.className = 'overlay-line';
+          line.textContent = row;
+          sample.append(line);
+        });
+      }
 
-      const horizontal = s.overlay_horizontal === '1';
+      // Table layouts are vertical cards; only the text layouts can be a horizontal bar.
+      const horizontal = !tableLayout && s.overlay_horizontal === '1';
       sample.classList.toggle('horizontal', horizontal);
       sample.classList.toggle('hidden', !s.overlay);
       const bottomCorner = s.overlay_corner === '2' || s.overlay_corner === '3';
@@ -640,6 +743,8 @@
       sample.style.setProperty('--sample-color', `rgba(${previewRgb.join(', ')}, ${previewOpacity})`);
       const backgroundOpacity = Math.max(0, Math.min(100, Number(s.background_opacity) || 0)) / 100;
       const previewHasBackground = !!s.background_enabled && rows.length > 0;
+      sample.classList.toggle('has-bg', previewHasBackground);
+      sample.style.setProperty('--text-alpha', String(previewOpacity));
       // The preview is downscaled from a 1080p game frame; keep text legible while tracking the configured size.
       const previewScale = Math.max(0.1, screen.clientWidth / 1920);
       sample.style.backgroundColor = previewHasBackground
@@ -647,10 +752,12 @@
         : 'transparent';
       sample.style.borderRadius = previewHasBackground ? `${7 * previewScale}px` : '0';
       sample.style.padding = previewHasBackground
-        ? `${6 * previewScale}px ${10 * previewScale}px`
+        ? (pcLayout ? `${10 * previewScale}px ${14 * previewScale}px` : `${6 * previewScale}px ${10 * previewScale}px`)
         : '0';
       const requestedPreviewFont = Number(s.overlay_font) * previewScale;
       sample.style.setProperty('--sample-font', `${requestedPreviewFont}px`);
+      sample.style.setProperty('--table-gap', `${requestedPreviewFont * (pcLayout ? 1.05 : 0.85)}px`);
+      sample.style.setProperty('--table-row-gap', `${pcLayout ? requestedPreviewFont * 0.16 : 0}px`);
       const gapScale = { short: 0.35, medium: 0.72, long: 1.15 }[s.overlay_horizontal_spacing] ?? 0.72;
       sample.style.setProperty('--sample-gap', `${requestedPreviewFont * gapScale}px`);
       const x = Math.max(0, Number(s.overlay_x) || 0) * (screen.clientWidth / 1920);
@@ -666,7 +773,7 @@
           sample.style.setProperty('--sample-gap', `${fitted * gapScale}px`);
         }
       }
-      sample.style.textShadow = s.text_shadow ? `${1.5 * previewScale}px ${1.5 * previewScale}px 0 rgba(0,0,0,.82)` : 'none';
+      sample.style.textShadow = (pcLayout || s.text_shadow) ? `${1.5 * previewScale}px ${1.5 * previewScale}px 0 rgba(0,0,0,.82)` : 'none';
       const marginX = Math.max(3, x);
       if (horizontal) {
         sample.style.left = s.overlay_horizontal_align === 'center'
@@ -681,6 +788,13 @@
       }
       sample.style.top = bottomCorner ? 'auto' : `${Math.max(3, y)}px`;
       sample.style.bottom = bottomCorner ? `${Math.max(3, y)}px` : 'auto';
+      // Locked controls: the PC card owns its colours, shadow and orientation; the
+      // grid is vertical only. Stored values are kept, they just do not apply.
+      $('text_color').closest('.field').classList.toggle('locked', pcLayout);
+      $('text_shadow').closest('.field').classList.toggle('locked', pcLayout);
+      document.querySelector('[data-setting="overlay_horizontal"]').closest('.field').classList.toggle('locked', tableLayout);
+      $('row-spacing-field').classList.toggle('locked', pcLayout);
+      $('lock-note').classList.toggle('show', pcLayout);
       $('horizontal-options').style.display = horizontal ? '' : 'none';
       $('spacing-field').style.display = horizontal ? '' : 'none';
       markDirty();
@@ -789,7 +903,7 @@
     function generateConfig() {
       const s = readState();
       const bool = v => v ? '1' : '0';
-      return `# PrefBar 0.3.1 configuration\n\n[notifications]\nnotifications=${bool(s.notifications)}\nstartup_notification=${bool(s.startup_notification)}\nerror_notifications=${bool(s.error_notifications)}\nwarning_notifications=${bool(s.warning_notifications)}\ndebug_notifications=${bool(s.debug_notifications)}\ndebug_notify=${s.debug_notify}\nnotify_sec=${s.notify_sec}\n\n[overlay]\noverlay=${bool(s.overlay)}\ntext_color=${s.text_color}\ntext_opacity=${s.text_opacity}\nbackground_enabled=${bool(s.background_enabled)}\nbackground_opacity=${s.background_opacity}\ntext_shadow=${bool(s.text_shadow)}\noverlay_mode=${s.overlay_mode}\noverlay_font=${s.overlay_font}\noverlay_corner=${s.overlay_corner}\noverlay_x=${s.overlay_x}\noverlay_y=${s.overlay_y}\noverlay_format=${s.overlay_format}\noverlay_horizontal=${s.overlay_horizontal}\noverlay_horizontal_spacing=${s.overlay_horizontal_spacing}\noverlay_horizontal_align=${s.overlay_horizontal_align}\n\n[telemetry]\nsensors=${bool(s.sensors)}\nshow_fps=${bool(s.show_fps)}\nshow_frametime=${bool(s.show_frametime)}\nshow_1percent_low=${bool(s.show_1percent_low)}\nshow_cpu_usage=${bool(s.show_cpu_usage)}\nshow_cpu_temp=${bool(s.show_cpu_temp)}\nshow_cpu_clock=${bool(s.show_cpu_clock)}\nshow_gpu_temp=${bool(s.show_gpu_temp)}\ngpu_temp_label=${s.gpu_temp_label}\nshow_gpu_clock=${bool(s.show_gpu_clock)}\nshow_fan_duty=${bool(s.show_fan_duty)}\nshow_ram=${bool(s.show_ram)}\nshow_vram=${bool(s.show_vram)}\nshow_power=${bool(s.show_power)}\nshow_m2_temp=${bool(s.show_m2_temp)}\nm2_temp_label=${s.m2_temp_label}\n\n[cooling]\nfan_target_temperature=${s.fan_target_override ? s.fan_target_degrees : 'system'}\n\n[input]\ntouchpad_toggle=${bool(s.touchpad_toggle)}\n\n[diagnostics]\ndiag=${bool(s.diag)}\npoll_us=${s.poll_us}\n`;
+      return `# PrefBar 0.3.1 configuration\n\n[notifications]\nnotifications=${bool(s.notifications)}\nstartup_notification=${bool(s.startup_notification)}\nerror_notifications=${bool(s.error_notifications)}\nwarning_notifications=${bool(s.warning_notifications)}\ndebug_notifications=${bool(s.debug_notifications)}\ndebug_notify=${s.debug_notify}\nnotify_sec=${s.notify_sec}\n\n[overlay]\noverlay=${bool(s.overlay)}\ntext_color=${s.text_color}\ntext_opacity=${s.text_opacity}\nbackground_enabled=${bool(s.background_enabled)}\nbackground_opacity=${s.background_opacity}\ntext_shadow=${bool(s.text_shadow)}\noverlay_mode=${s.overlay_mode}\noverlay_font=${s.overlay_font}\noverlay_corner=${s.overlay_corner}\noverlay_x=${s.overlay_x}\noverlay_y=${s.overlay_y}\noverlay_format=${s.overlay_format}\noverlay_spacing=${s.overlay_spacing}\noverlay_horizontal=${s.overlay_horizontal}\noverlay_horizontal_spacing=${s.overlay_horizontal_spacing}\noverlay_horizontal_align=${s.overlay_horizontal_align}\n\n[telemetry]\nsensors=${bool(s.sensors)}\nshow_fps=${bool(s.show_fps)}\nshow_frametime=${bool(s.show_frametime)}\nshow_1percent_low=${bool(s.show_1percent_low)}\nshow_cpu_usage=${bool(s.show_cpu_usage)}\nshow_cpu_temp=${bool(s.show_cpu_temp)}\nshow_cpu_clock=${bool(s.show_cpu_clock)}\nshow_gpu_temp=${bool(s.show_gpu_temp)}\ngpu_temp_label=${s.gpu_temp_label}\nshow_gpu_clock=${bool(s.show_gpu_clock)}\nshow_fan_duty=${bool(s.show_fan_duty)}\nshow_ram=${bool(s.show_ram)}\nshow_vram=${bool(s.show_vram)}\nshow_power=${bool(s.show_power)}\nshow_m2_temp=${bool(s.show_m2_temp)}\nm2_temp_label=${s.m2_temp_label}\n\n[cooling]\nfan_target_temperature=${s.fan_target_override ? s.fan_target_degrees : 'system'}\n\n[input]\ntouchpad_toggle=${bool(s.touchpad_toggle)}\n\n[diagnostics]\ndiag=${bool(s.diag)}\npoll_us=${s.poll_us}\n`;
     }
     $('copyConfig').addEventListener('click', async () => {
       const value = $('config-output').textContent;
@@ -866,7 +980,7 @@
     }
     $('resetBtn').addEventListener('click', () => {
       for (const [key, value] of Object.entries(defaults)) {
-        if (['overlay_format','overlay_horizontal','overlay_horizontal_spacing','overlay_horizontal_align'].includes(key)) {
+        if (['overlay_format','overlay_spacing','overlay_horizontal','overlay_horizontal_spacing','overlay_horizontal_align'].includes(key)) {
           const group = document.querySelector(`[data-setting="${key}"]`); setSegment(group, value);
         } else if (typeof value === 'boolean') $(key).checked = value;
         else if (key === 'text_color') $('text_color').value = value;
@@ -889,7 +1003,7 @@
       });
 
       const segmentedKeys = [
-        'overlay_format', 'overlay_horizontal',
+        'overlay_format', 'overlay_spacing', 'overlay_horizontal',
         'overlay_horizontal_spacing', 'overlay_horizontal_align'
       ];
       for (const [key, defaultValue] of Object.entries(defaults)) {
