@@ -332,6 +332,38 @@ void test_table_is_safe_with_bad_input() {
     CHECK(prefbar::table_cell_font_px(30, true) > 30 && prefbar::table_cell_font_px(30, false) == 30,
           "big cells use a larger font");
 }
+
+void test_wrap_keeps_everything_on_one_line_when_it_fits() {
+    const float w[3] = {100, 100, 100};
+    std::size_t line_of[3]; float lw[prefbar::kMaxWrapLines] = {};
+    CHECK(prefbar::wrap_items(w, 3, 10, 400, line_of, lw) == 1, "fits on one line");
+    CHECK(line_of[0] == 0 && line_of[2] == 0 && lw[0] == 320, "line width includes gaps, got %.0f", lw[0]);
+    CHECK(prefbar::wrap_items(w, 3, 10, 320, line_of, lw) == 1, "exactly fitting stays on one line");
+}
+
+void test_wrap_starts_a_second_line_only_when_needed() {
+    const float w[4] = {100, 100, 100, 100};
+    std::size_t line_of[4]; float lw[prefbar::kMaxWrapLines] = {};
+    CHECK(prefbar::wrap_items(w, 4, 10, 330, line_of, lw) == 2, "needs two lines");
+    CHECK(line_of[0] == 0 && line_of[2] == 0 && line_of[3] == 1, "the last item moves down");
+    CHECK(lw[0] == 320 && lw[1] == 100, "line widths");
+    CHECK(prefbar::wrap_items(w, 4, 10, 50, line_of, lw) == 4, "nothing fits: one item per line");
+    CHECK(prefbar::wrap_items(nullptr, 0, 10, 50, nullptr, nullptr) == 0, "no items");
+}
+
+void test_fit_scale_prefers_wrapping_over_shrinking() {
+    const float w[4] = {100, 100, 100, 100};
+    /* 4 items need 430 on one line; with 2 lines 210 is enough */
+    CHECK(prefbar::fit_wrap_scale(w, 4, 10, 300, 1.0f, 0.2f, 2) == 1.0f,
+          "wrapping to two lines keeps full size");
+    const float s = prefbar::fit_wrap_scale(w, 4, 10, 150, 1.0f, 0.2f, 2);
+    CHECK(s < 1.0f && s > 0.5f, "shrinks only when two lines are not enough, got %.2f", s);
+    float scaled[4];
+    for (int i = 0; i < 4; ++i) scaled[i] = w[i] * s;
+    CHECK(prefbar::wrap_items(scaled, 4, 10 * s, 150, nullptr, nullptr) <= 2, "the result really fits");
+    CHECK(prefbar::fit_wrap_scale(w, 4, 10, 1, 1.0f, 0.3f, 2) == 0.3f, "never below the minimum");
+    CHECK(prefbar::fit_wrap_scale(w, 4, 10, 1000, 0.9f, 0.3f, 2) == 0.9f, "never above the target");
+}
 } // namespace
 
 int main() {
@@ -355,6 +387,9 @@ int main() {
     test_table_right_edge_is_stable_when_digits_change();
     test_table_big_cell_shares_the_row_baseline();
     test_table_is_safe_with_bad_input();
+    test_wrap_keeps_everything_on_one_line_when_it_fits();
+    test_wrap_starts_a_second_line_only_when_needed();
+    test_fit_scale_prefers_wrapping_over_shrinking();
     if (failures != 0) {
         std::printf("%d layout test(s) failed\n", failures);
         return 1;

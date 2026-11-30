@@ -183,6 +183,7 @@ struct BackgroundState {
     bool shown;
     float x, y, width, height;
     float opacity;
+    std::uint64_t applied_ms;   /* when the properties were last sent to PUI */
 };
 BackgroundState g_background_state{};
 /* PC card accent strip: a second, narrow panel drawn along the card's left edge. */
@@ -894,6 +895,10 @@ void prefbar_blank_rows() {
     }
 }
 
+constexpr float kAccentRed = 0.42f;
+constexpr float kAccentGreen = 0.55f;
+constexpr float kAccentBlue = 1.0f;
+
 void retire_telemetry_background(MonoObject* root);   /* defined with the panel code */
 
 void prefbar_remove_rows(MonoObject* root) {
@@ -1283,14 +1288,16 @@ Rgb table_style_color(std::uint8_t style, bool pc, float user_r, float user_g, f
 }
 
 bool set_background_opacity(
-    MonoClass* panel_class, MonoClass* widget_class, MonoObject* panel, float opacity) {
+    MonoClass* panel_class, MonoClass* widget_class, MonoObject* panel, float opacity,
+    float red, float green, float blue) {
 
     /* Same rule as at creation: BackgroundOpacity when this build has it,
-     * otherwise the colour's own alpha. */
+     * otherwise the colour's own alpha. The colour must be the panel's own:
+     * the PC accent strip is blue, the backdrop is black. */
     if (background_property_exists(panel_class, widget_class, "BackgroundOpacity"))
         return set_property_direct_fallback(
             panel_class, widget_class, panel, "BackgroundOpacity", opacity);
-    MonoObject* color = create_color(0.0f, 0.0f, 0.0f, opacity);
+    MonoObject* color = create_color(red, green, blue, opacity);
     return color && set_property_object_fallback(
         panel_class, widget_class, panel, "BackgroundColor", color);
 }
@@ -1306,7 +1313,10 @@ bool update_telemetry_background(
     float width,
     float height,
     float opacity,
-    BackgroundState* state_override = nullptr) {
+    BackgroundState* state_override = nullptr,
+    float red = 0.0f,
+    float green = 0.0f,
+    float blue = 0.0f) {
 
     MonoClass* panel_class = mono_class_from_name_(
         g_pui_image, "Sce.PlayStation.PUI.UI2", "Panel");
@@ -1324,7 +1334,10 @@ bool update_telemetry_background(
     }
 
     BackgroundState& st = state_override ? *state_override : g_background_state;
-    const bool first = !st.known;
+    /* Re-send everything about once a second even when nothing changed, so a
+     * panel that PUI reset or redrew behind our back repairs itself. */
+    const std::uint64_t now_ms = prefbar_now_ms();
+    const bool first = !st.known || now_ms - st.applied_ms >= 1000U;
     const bool geometry_changed = first || st.x != x || st.y != y ||
         st.width != width || st.height != height;
     const bool opacity_changed = first || st.opacity != opacity;
@@ -1347,7 +1360,7 @@ bool update_telemetry_background(
     if (!show && visibility_changed)
         visibility_ok = set_visibility();
     if (opacity_changed)
-        (void)set_background_opacity(panel_class, widget_class, panel, opacity);
+        (void)set_background_opacity(panel_class, widget_class, panel, opacity, red, green, blue);
     if (geometry_changed) {
         geometry_ok &= set_property_direct_fallback(
             panel_class, widget_class, panel, "X", x);
@@ -1361,7 +1374,7 @@ bool update_telemetry_background(
     if (show && visibility_changed)
         visibility_ok = set_visibility();
 
-    st = BackgroundState{true, show, x, y, width, height, opacity};
+    st = BackgroundState{true, show, x, y, width, height, opacity, now_ms};
 
     static unsigned int shown_logs = 0;
     if (show && shown_logs++ < 4) {
@@ -1391,7 +1404,8 @@ void retire_telemetry_background(MonoObject* root) {
     if (accent) {
         g_accent_state = BackgroundState{};
         (void)update_telemetry_background(
-            accent, false, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, &g_accent_state);
+            accent, false, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, &g_accent_state,
+            kAccentRed, kAccentGreen, kAccentBlue);
     }
     remove_and_release_handle(root, g_telemetry_accent_handle);
     g_accent_state = BackgroundState{};
@@ -1523,7 +1537,7 @@ void ensure_telemetry_accent(MonoObject* root) {
     g_telemetry_accent_retry_after_ms = now + 3000U;
 
     MonoObject* strip = create_telemetry_background_panel(
-        1.0f, "id_prefbar_accent", 0.42f, 0.55f, 1.0f);
+        1.0f, "id_prefbar_accent", kAccentRed, kAccentGreen, kAccentBlue);
     if (!strip)
         return;
     if (!append_child(root, strip)) {
@@ -1776,7 +1790,7 @@ void prefbar_draw_text() {
         }
         /* A slot relaxes only after a calm spell, so one outlier reading cannot
          * leave a wide gap for the rest of the session. */
-        g_telemetry_width_cache.set_decay_window_ms(45000);
+        g_telemetry_width_cache.set_decay_window_ms(20000);
         prefbar_blank_rows();
         for (auto& h : g_telemetry_row_handle)
             remove_and_release_handle(root, h);
@@ -2029,30 +2043,25 @@ void prefbar_draw_text() {
                 ::prefbar::intra_row_gap(font);
         return width;
     };
-    const auto groups_total_width = [&](int font) {
-        float width = 0.0f;
-        for (int g = 0; g < group_count; ++g)
-            width += group_width(g, font);
-        return width;
-    };
 
     if (horizontal && group_count > 0) {
-        const float horizontal_text_width = groups_total_width(effective_font);
-        const float current_gap_total =
-            static_cast<float>(group_count - 1) *
-            static_cast<float>(effective_font) * horizontal_gap_scale;
-        const float current_total = horizontal_text_width + current_gap_total;
-        const float requested_total = current_total *
-            static_cast<float>(requested_font) / static_cast<float>(effective_font);
         const float available_width = screen_width > 2.0f * mx
             ? screen_width - 2.0f * mx : 0.0f;
-        int fitted_font = requested_font;
-        if (requested_total > available_width && requested_total > 0.0f) {
-            fitted_font = static_cast<int>(
-                static_cast<float>(requested_font) * available_width / requested_total);
-            if (fitted_font < 10)
-                fitted_font = 10;
-        }
+        /* The bar wraps onto a second line before the text is shrunk; the font
+         * only gets smaller when even two lines cannot hold every group. */
+        float group_widths[PREFBAR_ROWS]{};
+        for (int g = 0; g < group_count; ++g)
+            group_widths[g] = group_width(g, effective_font);
+        const float scale = ::prefbar::fit_wrap_scale(
+            group_widths, static_cast<std::size_t>(group_count),
+            static_cast<float>(effective_font) * horizontal_gap_scale, available_width,
+            static_cast<float>(requested_font) / static_cast<float>(effective_font),
+            10.0f / static_cast<float>(effective_font), ::prefbar::kMaxHorizontalLines);
+        int fitted_font = static_cast<int>(static_cast<float>(effective_font) * scale);
+        if (fitted_font > requested_font)
+            fitted_font = requested_font;
+        if (fitted_font < 10)
+            fitted_font = 10;
 
         const int previous_effective_font = effective_font;
         if (fitted_font != effective_font) {
@@ -2102,9 +2111,8 @@ void prefbar_draw_text() {
     const float card_pad_y = pc_layout ? 10.0f : 7.0f;
     if (table_layout) {
         if (group_count > 0) {
-            /* Columns come from each row's cell positions. Values hug the right
-             * edge of their column, so a number gaining a digit grows leftwards
-             * and never moves its neighbours. */
+            /* Columns come from each row's cell positions. Every cell hugs the left
+             * of its column, so a number gaining a digit only changes its own tail. */
             ::prefbar::TableCellIn table_in[PREFBAR_CELLS]{};
             ::prefbar::TableCellOut table_out[PREFBAR_CELLS]{};
             std::size_t first_of[PREFBAR_ROWS]{};
@@ -2119,11 +2127,11 @@ void prefbar_draw_text() {
                 table_in[c].current = current_width[c];
                 /* The PC card keeps its own rhythm; the grid follows the spacing setting. */
                 table_in[c].height = ::prefbar::line_pitch(
-                    cell_px, pc_layout ? ::prefbar::kSpacingNormal : spacing);
-                table_in[c].right = !prefbar_style_is_label(cell_style[c]);
+                    cell_px, pc_layout ? ::prefbar::kSpacingTight : spacing);
+                table_in[c].right = false;   /* every cell hugs the left of its column */
             }
-            const float column_gap = static_cast<float>(requested_font) * (pc_layout ? 1.05f : 0.85f);
-            const float row_gap = pc_layout ? static_cast<float>(requested_font) * 0.16f : 0.0f;
+            const float column_gap = static_cast<float>(requested_font) * (pc_layout ? 0.70f : 0.55f);
+            const float row_gap = pc_layout ? static_cast<float>(requested_font) * 0.08f : 0.0f;
             const ::prefbar::TableExtent extent = ::prefbar::layout_table(
                 table_in, first_of, count_of, static_cast<std::size_t>(group_count),
                 column_gap, row_gap, table_out);
@@ -2147,23 +2155,47 @@ void prefbar_draw_text() {
     } else if (horizontal) {
         const float horizontal_gap =
             static_cast<float>(effective_font) * horizontal_gap_scale;
-        const float horizontal_total_width = groups_total_width(effective_font) +
-            static_cast<float>(group_count > 0 ? group_count - 1 : 0) * horizontal_gap;
-        float horizontal_x = mx;
-        if (horizontal_alignment_mode == PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_RIGHT) {
-            horizontal_x = screen_width - mx - horizontal_total_width;
-        } else if (horizontal_alignment_mode != PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_LEFT) {
-            horizontal_x = (screen_width - horizontal_total_width) * 0.5f;
-        }
-        if (horizontal_x < mx)
-            horizontal_x = mx;
+        const float available_width = screen_width > 2.0f * mx
+            ? screen_width - 2.0f * mx : 0.0f;
+        float group_widths[PREFBAR_ROWS]{};
+        for (int g = 0; g < group_count; ++g)
+            group_widths[g] = group_width(g, effective_font);
+        std::size_t line_of[PREFBAR_ROWS]{};
+        float line_width[::prefbar::kMaxWrapLines]{};
+        std::size_t lines = ::prefbar::wrap_items(
+            group_widths, static_cast<std::size_t>(group_count), horizontal_gap,
+            available_width, line_of, line_width);
+        if (lines > ::prefbar::kMaxWrapLines)
+            lines = ::prefbar::kMaxWrapLines;
+        if (lines < 1)
+            lines = 1;
+        /* Bottom corners reserve however many lines the bar really uses. */
+        const float bar_y0 = bottom_corner
+            ? screen_height - my - line_h * static_cast<float>(lines)
+            : my;
 
-        float cursor = horizontal_x;
+        float cursor = 0.0f;
+        std::size_t current_line = static_cast<std::size_t>(-1);
         for (int g = 0; g < group_count; ++g) {
+            std::size_t line = line_of[g];
+            if (line >= ::prefbar::kMaxWrapLines)
+                line = ::prefbar::kMaxWrapLines - 1;
+            if (line != current_line) {
+                current_line = line;
+                float horizontal_x = mx;
+                if (horizontal_alignment_mode == PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_RIGHT) {
+                    horizontal_x = screen_width - mx - line_width[line];
+                } else if (horizontal_alignment_mode != PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_LEFT) {
+                    horizontal_x = (screen_width - line_width[line]) * 0.5f;
+                }
+                if (horizontal_x < mx)
+                    horizontal_x = mx;
+                cursor = horizontal_x;
+            }
             for (int k = 0; k < group_cells[g]; ++k) {
                 const int c = group_first[g] + k;
                 cell_x[c] = cursor;
-                cell_y[c] = y0;
+                cell_y[c] = bar_y0 + line_h * static_cast<float>(line);
                 cursor += slot[c];
                 if (k + 1 < group_cells[g])
                     cursor += intra_gap;
@@ -2292,7 +2324,7 @@ void prefbar_draw_text() {
             constexpr float kAccentWidth = 4.0f;
             (void)update_telemetry_background(
                 accent, want_accent, panel_x, panel_y, kAccentWidth, panel_h, 1.0f,
-                &g_accent_state);
+                &g_accent_state, kAccentRed, kAccentGreen, kAccentBlue);
         }
     }
 

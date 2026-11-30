@@ -33,8 +33,8 @@
 
 /* Style bytes. They sit in the C0 control range so they can never collide with
  * printable reading text. */
-#define PREFBAR_ST_LABEL     0x11   /* dim label, left aligned                  */
-#define PREFBAR_ST_VALUE     0x12   /* neutral value, right aligned             */
+#define PREFBAR_ST_LABEL     0x11   /* dim label                                */
+#define PREFBAR_ST_VALUE     0x12   /* neutral value                            */
 #define PREFBAR_ST_GOOD      0x13   /* value in the healthy colour              */
 #define PREFBAR_ST_WARN      0x14   /* value in the warning colour              */
 #define PREFBAR_ST_HOT       0x15   /* value in the critical colour             */
@@ -47,7 +47,7 @@
 #define PREFBAR_ST_BIG_GOOD  0x1C   /* large number, healthy                    */
 #define PREFBAR_ST_BIG_WARN  0x1D   /* large number, warning                    */
 #define PREFBAR_ST_BIG_HOT   0x1E   /* large number, critical                   */
-#define PREFBAR_ST_UNIT      0x1F   /* secondary text, dim, right aligned       */
+#define PREFBAR_ST_UNIT      0x1F   /* secondary text, dim                      */
 #define PREFBAR_STYLE_FIRST  0x11
 #define PREFBAR_STYLE_LAST   0x1F
 
@@ -61,7 +61,7 @@ static inline int prefbar_style_is_big(unsigned char s)
     return s >= PREFBAR_ST_BIG_VALUE && s <= PREFBAR_ST_BIG_HOT;
 }
 
-/* Labels sit at the left of their column; everything else lines up on the right. */
+/* Labels are dim or category coloured; everything else is a reading. */
 static inline int prefbar_style_is_label(unsigned char s)
 {
     return s == PREFBAR_ST_LABEL || (s >= PREFBAR_ST_CPU && s <= PREFBAR_ST_FRAME);

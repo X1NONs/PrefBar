@@ -2305,115 +2305,102 @@ static unsigned char table_label_style(int pc, unsigned char category)
     return pc ? category : (unsigned char)PREFBAR_ST_LABEL;
 }
 
+/* One reading per row, "label value", the way PC overlays list them:
+ *   CPU 45%
+ *   CPU 62C
+ * Every cell is left aligned, so a value gaining a digit only changes its own
+ * tail and the card stays narrow. */
+static void table_row(char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN], int *n,
+                      unsigned char label_style, const char *label,
+                      unsigned char value_style, const char *fmt, ...)
+{
+    char row[PREFBAR_ROW_LEN];
+    char value[PREFBAR_ROW_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(value, sizeof value, fmt, ap);
+    va_end(ap);
+    row[0] = '\0';
+    table_cell(row, sizeof row, label_style, "%s", label);
+    table_cell(row, sizeof row, value_style, "%s", value);
+    append_overlay_row(rows, n, row);
+}
+
 static void build_table_rows(const config_t *cfg, const report_t *r, const sensors_t *s,
                              char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN], int *n, int pc)
 {
-    char row[PREFBAR_ROW_LEN];
     const int sensors = cfg->sensors;
     const char *m2_label = cfg->m2_temp_label_ssd ? "SSD" : "M.2";
+    const unsigned char frame_label = table_label_style(pc, PREFBAR_ST_FRAME);
 
-    /* Frame row. The PC card leads with a large, colour-coded frame rate. */
-    row[0] = '\0';
-    if (cfg->show_fps && pc)
+    if (cfg->show_fps)
     {
-        if (r->idle)
-            table_cell(row, sizeof row, PREFBAR_ST_BIG_VALUE, "--");
+        if (pc)
+        {
+            /* The PC card leads with a large, colour-coded frame rate. */
+            char row[PREFBAR_ROW_LEN];
+            row[0] = '\0';
+            if (r->idle)
+                table_cell(row, sizeof row, PREFBAR_ST_BIG_VALUE, "--");
+            else
+                table_cell(row, sizeof row,
+                           prefbar_style_for_level(prefbar_level_fps(r->fps), 1), "%.0f", r->fps);
+            table_cell(row, sizeof row, PREFBAR_ST_FRAME, "FPS");
+            append_overlay_row(rows, n, row);
+        }
         else
-            table_cell(row, sizeof row,
-                       prefbar_style_for_level(prefbar_level_fps(r->fps), 1), "%.0f", r->fps);
-        table_cell(row, sizeof row, PREFBAR_ST_FRAME, "FPS");
-    }
-    else if (cfg->show_fps)
-    {
-        table_cell(row, sizeof row, PREFBAR_ST_LABEL, "FPS");
-        table_cell(row, sizeof row, PREFBAR_ST_VALUE, r->idle ? "--" : "%.1f", r->fps);
-    }
-    else if (cfg->show_frametime || cfg->show_1percent_low)
-    {
-        table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_FRAME), "FRAME");
+            table_row(rows, n, PREFBAR_ST_LABEL, "FPS", PREFBAR_ST_VALUE,
+                      r->idle ? "--" : "%.1f", r->fps);
     }
     if (cfg->show_frametime)
-        table_cell(row, sizeof row, PREFBAR_ST_VALUE, r->idle ? "--" : "%.1fms", r->avg_ms);
+        table_row(rows, n, frame_label, "FT", PREFBAR_ST_VALUE,
+                  r->idle ? "--" : "%.1fms", r->avg_ms);
     if (cfg->show_1percent_low)
-        table_cell(row, sizeof row, PREFBAR_ST_VALUE, r->idle ? "1%%L --" : "1%%L %.1f", r->low1_fps);
-    append_overlay_row(rows, n, row);
+        table_row(rows, n, frame_label, "1%L", PREFBAR_ST_VALUE,
+                  r->idle ? "--" : "%.1f", r->low1_fps);
 
-    row[0] = '\0';
+    const unsigned char cpu = table_label_style(pc, PREFBAR_ST_CPU);
     if (sensors && cfg->show_cpu_usage && s->have_cpu)
-    {
-        table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_CPU), "CPU");
-        table_cell(row, sizeof row, table_value_style(pc, prefbar_level_load(s->cpu_avg)),
-                   "%.0f%%", s->cpu_avg);
-    }
+        table_row(rows, n, cpu, "CPU", table_value_style(pc, prefbar_level_load(s->cpu_avg)),
+                  "%.0f%%", s->cpu_avg);
     if (sensors && cfg->show_cpu_temp && s->have_cpu_temp)
-    {
-        if (!row[0])
-            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_CPU), "CPU");
-        table_cell(row, sizeof row, table_value_style(pc, prefbar_level_temp(s->cpu_temp)),
-                   "%dC", s->cpu_temp);
-    }
+        table_row(rows, n, cpu, "CPU", table_value_style(pc, prefbar_level_temp(s->cpu_temp)),
+                  "%dC", s->cpu_temp);
     if (sensors && cfg->show_cpu_clock && s->have_cpu_clock)
-    {
-        if (!row[0])
-            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_CPU), "CPU");
-        table_cell(row, sizeof row, PREFBAR_ST_VALUE, "%dMHz", s->cpu_clock_mhz);
-    }
-    append_overlay_row(rows, n, row);
+        table_row(rows, n, cpu, "CPU", PREFBAR_ST_VALUE, "%dMHz", s->cpu_clock_mhz);
 
-    row[0] = '\0';
-    {
-        const int temp = sensors && cfg->show_gpu_temp && s->have_soc_temp;
-        const int clock = sensors && cfg->show_gpu_clock && s->have_gpu_clock;
-        if (temp || clock)
-            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_GPU), "GPU");
-        if (clock && cfg->gpu_temp_label_soc)
-            table_cell(row, sizeof row, PREFBAR_ST_VALUE, "%dMHz", s->gpu_clock_mhz);
-        if (temp)
-            table_cell(row, sizeof row, table_value_style(pc, prefbar_level_temp(s->soc_temp)),
-                       cfg->gpu_temp_label_soc ? "SoC %dC" : "%dC", s->soc_temp);
-        if (clock && !cfg->gpu_temp_label_soc)
-            table_cell(row, sizeof row, PREFBAR_ST_VALUE, "%dMHz", s->gpu_clock_mhz);
-    }
-    append_overlay_row(rows, n, row);
+    const unsigned char gpu = table_label_style(pc, PREFBAR_ST_GPU);
+    if (sensors && cfg->show_gpu_temp && s->have_soc_temp)
+        table_row(rows, n, gpu, cfg->gpu_temp_label_soc ? "SoC" : "GPU",
+                  table_value_style(pc, prefbar_level_temp(s->soc_temp)), "%dC", s->soc_temp);
+    if (sensors && cfg->show_gpu_clock && s->have_gpu_clock)
+        table_row(rows, n, gpu, "GPU", PREFBAR_ST_VALUE, "%dMHz", s->gpu_clock_mhz);
 
-    row[0] = '\0';
+    const unsigned char mem = table_label_style(pc, PREFBAR_ST_MEM);
     if (sensors && cfg->show_ram && s->have_ram)
     {
-        const double used = (double)s->ram_used_mb / 1024.0;
-        const double total = (double)s->ram_total_mb / 1024.0;
         const double pct = s->ram_total_mb > 0 ? 100.0 * s->ram_used_mb / s->ram_total_mb : 0.0;
-        table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_MEM), "MEM");
-        table_cell(row, sizeof row, table_value_style(pc, prefbar_level_load(pct)),
-                   "%.1f/%.1fG", used, total);
+        table_row(rows, n, mem, "RAM", table_value_style(pc, prefbar_level_load(pct)),
+                  "%.1f/%.1fG", (double)s->ram_used_mb / 1024.0, (double)s->ram_total_mb / 1024.0);
     }
     if (sensors && cfg->show_vram && s->have_vram)
-    {
-        if (!row[0])
-            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_MEM), "MEM");
-        table_cell(row, sizeof row, table_value_style(pc, prefbar_level_load(s->vram_pct)),
-                   "VRAM %.0f%%", s->vram_pct);
-    }
-    append_overlay_row(rows, n, row);
+        table_row(rows, n, mem, "VRAM", table_value_style(pc, prefbar_level_load(s->vram_pct)),
+                  "%.0f%%", s->vram_pct);
 
-    row[0] = '\0';
+    const unsigned char sys = table_label_style(pc, PREFBAR_ST_SYS);
+    if (sensors && cfg->show_fan_duty && s->have_fan)
+        table_row(rows, n, sys, "FAN", table_value_style(pc, prefbar_level_load(s->fan)),
+                  "%d%%", s->fan);
+    if (sensors && cfg->show_power && s->have_power)
+        table_row(rows, n, sys, "PWR", PREFBAR_ST_VALUE, "%.0fW", s->power_w);
+    if (sensors && cfg->show_m2_temp && s->m2_temp_api_present)
     {
-        const int fan = sensors && cfg->show_fan_duty && s->have_fan;
-        const int power = sensors && cfg->show_power && s->have_power;
-        const int m2 = sensors && cfg->show_m2_temp && s->m2_temp_api_present;
-        if (fan || power || m2)
-            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_SYS), "SYS");
-        if (fan)
-            table_cell(row, sizeof row, table_value_style(pc, prefbar_level_load(s->fan)),
-                       "FAN %d%%", s->fan);
-        if (power)
-            table_cell(row, sizeof row, PREFBAR_ST_VALUE, "PWR %.0fW", s->power_w);
-        if (m2 && s->have_m2_temp)
-            table_cell(row, sizeof row, table_value_style(pc, prefbar_level_ssd_temp(s->m2_temp)),
-                       "%s %dC", m2_label, s->m2_temp);
-        else if (m2)
-            table_cell(row, sizeof row, PREFBAR_ST_VALUE, "%s N/A", m2_label);
+        if (s->have_m2_temp)
+            table_row(rows, n, sys, m2_label,
+                      table_value_style(pc, prefbar_level_ssd_temp(s->m2_temp)), "%dC", s->m2_temp);
+        else
+            table_row(rows, n, sys, m2_label, PREFBAR_ST_VALUE, "N/A");
     }
-    append_overlay_row(rows, n, row);
 }
 
 static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s,

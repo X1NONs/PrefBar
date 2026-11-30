@@ -552,53 +552,35 @@
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => $('toast').classList.remove('show'), 3300);
     }
-    // Table layouts (grid / PC card): rows of {t: text, c: classes}. Mirrors the
-    // cells the controller sends; the colours follow the same health bands.
+    // Table layouts (grid / PC card): one reading per row, "label value", every
+    // cell left aligned. Mirrors the rows the controller sends; the colours follow
+    // the same health bands. Each row is [{t: text, c: classes}, ...].
     function buildTablePreviewRows(s, pc) {
       const rows = [];
       const sensor = !!s.sensors;
       const load = pct => pct < 70 ? 'good' : pct < 90 ? 'warn' : 'hot';
       const temp = c => c < 75 ? 'good' : c < 90 ? 'warn' : 'hot';
       const ssd = c => c < 55 ? 'good' : c < 70 ? 'warn' : 'hot';
-      const val = (t, level) => ({ t, c: `value right ${pc && level ? level : ''}`.trim() });
-      const lab = (t, cat) => ({ t, c: pc ? `left ${cat}` : 'left dim' });
-      const frame = [];
-      if (s.show_fps && pc) {
-        frame.push({ t: '59', c: 'right big good' }, { t: 'FPS', c: 'left frame' });
-      } else if (s.show_fps) {
-        frame.push({ t: 'FPS', c: 'left dim' }, val('59.9'));
-      } else if (s.show_frametime || s.show_1percent_low) {
-        frame.push(lab('FRAME', 'frame'));
+      const row = (label, cat, value, level) => rows.push([
+        { t: label, c: pc ? `left ${cat}` : 'left dim' },
+        { t: value, c: `left value ${pc && level ? level : ''}`.trim() }
+      ]);
+      if (s.show_fps) {
+        if (pc) rows.push([{ t: '59', c: 'left big good' }, { t: 'FPS', c: 'left frame' }]);
+        else row('FPS', 'frame', '59.9');
       }
-      if (s.show_frametime) frame.push(val('16.7ms'));
-      if (s.show_1percent_low) frame.push(val('1%L 55.0'));
-      if (frame.length) rows.push(frame);
-
-      const cpu = [];
-      if (sensor && s.show_cpu_usage) cpu.push(val('42%', load(42)));
-      if (sensor && s.show_cpu_temp) cpu.push(val('61C', temp(61)));
-      if (sensor && s.show_cpu_clock) cpu.push(val('3500MHz'));
-      if (cpu.length) rows.push([lab('CPU', 'cpu'), ...cpu]);
-
-      const gpu = [];
-      const soc = s.gpu_temp_label === 'soc';
-      const gTemp = sensor && s.show_gpu_temp ? val(soc ? 'SoC 78C' : '78C', temp(78)) : null;
-      const gClock = sensor && s.show_gpu_clock ? val('2230MHz') : null;
-      if (soc) { if (gClock) gpu.push(gClock); if (gTemp) gpu.push(gTemp); }
-      else { if (gTemp) gpu.push(gTemp); if (gClock) gpu.push(gClock); }
-      if (gpu.length) rows.push([lab('GPU', 'gpu'), ...gpu]);
-
-      const mem = [];
-      if (sensor && s.show_ram) mem.push(val('8.2/12.0G', load(68)));
-      if (sensor && s.show_vram) mem.push(val('VRAM 74%', load(74)));
-      if (mem.length) rows.push([lab('MEM', 'mem'), ...mem]);
-
-      const sys = [];
-      if (sensor && s.show_fan_duty) sys.push(val('FAN 44%', load(44)));
-      if (sensor && s.show_power) sys.push(val('PWR 118W'));
-      if (sensor && s.show_m2_temp) sys.push(val(`${s.m2_temp_label === 'ssd' ? 'SSD' : 'M.2'} 43C`, ssd(43)));
-      if (sys.length) rows.push([lab('SYS', 'sys'), ...sys]);
-
+      if (s.show_frametime) row('FT', 'frame', '16.7ms');
+      if (s.show_1percent_low) row('1%L', 'frame', '55.0');
+      if (sensor && s.show_cpu_usage) row('CPU', 'cpu', '42%', load(42));
+      if (sensor && s.show_cpu_temp) row('CPU', 'cpu', '61C', temp(61));
+      if (sensor && s.show_cpu_clock) row('CPU', 'cpu', '3500MHz');
+      if (sensor && s.show_gpu_temp) row(s.gpu_temp_label === 'soc' ? 'SoC' : 'GPU', 'gpu', '78C', temp(78));
+      if (sensor && s.show_gpu_clock) row('GPU', 'gpu', '2230MHz');
+      if (sensor && s.show_ram) row('RAM', 'mem', '8.2/12.0G', load(68));
+      if (sensor && s.show_vram) row('VRAM', 'mem', '74%', load(74));
+      if (sensor && s.show_fan_duty) row('FAN', 'sys', '44%', load(44));
+      if (sensor && s.show_power) row('PWR', 'sys', '118W');
+      if (sensor && s.show_m2_temp) row(s.m2_temp_label === 'ssd' ? 'SSD' : 'M.2', 'sys', '43C', ssd(43));
       if (s.overlay_mode === '1' && sensor) {
         if (s.show_cpu_usage) rows.push([{ t: 'cores: 58 42 61 38 55 32 17 11', c: 'left dim' }]);
         rows.push([{ t: 'idle/dt: 0.12 0.18 0.09 0.21 0.16 0.28 0.34 0.41', c: 'left dim' }]);
@@ -756,8 +738,8 @@
         : '0';
       const requestedPreviewFont = Number(s.overlay_font) * previewScale;
       sample.style.setProperty('--sample-font', `${requestedPreviewFont}px`);
-      sample.style.setProperty('--table-gap', `${requestedPreviewFont * (pcLayout ? 1.05 : 0.85)}px`);
-      sample.style.setProperty('--table-row-gap', `${pcLayout ? requestedPreviewFont * 0.16 : 0}px`);
+      sample.style.setProperty('--table-gap', `${requestedPreviewFont * (pcLayout ? 0.70 : 0.55)}px`);
+      sample.style.setProperty('--table-row-gap', `${pcLayout ? requestedPreviewFont * 0.08 : 0}px`);
       const gapScale = { short: 0.35, medium: 0.72, long: 1.15 }[s.overlay_horizontal_spacing] ?? 0.72;
       sample.style.setProperty('--sample-gap', `${requestedPreviewFont * gapScale}px`);
       const x = Math.max(0, Number(s.overlay_x) || 0) * (screen.clientWidth / 1920);

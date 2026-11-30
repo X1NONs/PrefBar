@@ -202,6 +202,79 @@ inline TableExtent layout_table(
     return extent;
 }
 
+/*
+ * Horizontal bars wrap instead of shrinking the text. Items (one per metric
+ * group) fill a line left to right; when the next one does not fit, a new line
+ * starts. The font is only reduced when even `max_lines` lines cannot hold them.
+ */
+constexpr std::size_t kMaxWrapLines = 4;
+/* How many lines a horizontal bar may use before its text is shrunk. */
+constexpr std::size_t kMaxHorizontalLines = 2;
+
+/* Greedy wrap. Returns how many lines are needed (possibly more than
+ * kMaxWrapLines). line_of[i] is the line of item i; line_width[l] is the width of
+ * line l for l < kMaxWrapLines. */
+inline std::size_t wrap_items(
+    const float* widths,
+    std::size_t count,
+    float gap,
+    float available,
+    std::size_t* line_of,
+    float* line_width) noexcept {
+
+    if (!widths || count == 0)
+        return 0;
+    std::size_t lines = 1;
+    float width = 0.0f;
+    bool any = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const float needed = any ? width + gap + widths[i] : widths[i];
+        if (any && needed > available) {
+            if (line_width && lines - 1 < kMaxWrapLines)
+                line_width[lines - 1] = width;
+            ++lines;
+            width = widths[i];
+        } else {
+            width = needed;
+        }
+        any = true;
+        if (line_of)
+            line_of[i] = lines - 1;
+    }
+    if (line_width && lines - 1 < kMaxWrapLines)
+        line_width[lines - 1] = width;
+    return lines;
+}
+
+/* Largest scale (never above target_scale, never below min_scale) at which the
+ * items fit in max_lines lines. widths and gap are given at scale 1. */
+inline float fit_wrap_scale(
+    const float* widths,
+    std::size_t count,
+    float gap,
+    float available,
+    float target_scale,
+    float min_scale,
+    std::size_t max_lines) noexcept {
+
+    if (!widths || count == 0 || target_scale <= min_scale)
+        return target_scale < min_scale ? min_scale : target_scale;
+    float scaled[64];
+    if (count > 64)
+        return target_scale;
+    float scale = target_scale;
+    for (int step = 0; step < 600; ++step) {
+        for (std::size_t i = 0; i < count; ++i)
+            scaled[i] = widths[i] * scale;
+        if (wrap_items(scaled, count, gap * scale, available, nullptr, nullptr) <= max_lines)
+            return scale;
+        scale *= 0.99f;
+        if (scale <= min_scale)
+            return min_scale;
+    }
+    return min_scale;
+}
+
 /* Resolve a right-anchored row from its reserved slot width. Invalid geometry
  * falls back to the left margin rather than propagating NaN into a PUI Widget.
  */

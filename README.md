@@ -35,7 +35,7 @@ The built-in performance bars available in some PS5 homebrew setups can conflict
 - **Four-corner positioning:** Place vertical overlays at the top-left, top-right, bottom-left, or bottom-right of the screen. Horizontal overlays use their separate left/center/right alignment setting.
 - **Horizontal overlay:** Display all enabled metrics in one horizontal bar, centered by default, with configurable left/center/right alignment and short, medium, or long spacing.
 - **Independent telemetry controls:** Enable or disable FPS, frametime, 1% low, CPU usage/temperature/clock, GPU temperature/clock, fan duty, RAM, VRAM, SoC power, and M.2 temperature separately. The GPU label can be changed with `gpu_temp_label`; the M.2 label defaults to `m2` and can be changed to `ssd` with `m2_temp_label=ssd`.
-- **Four overlay formats:** Compact groups related metrics; classic preserves the previous one-metric-per-row layout; **grid** lines the readings up in columns with dim labels; **PC** is a PC-style card with a large FPS number and colour-coded values (green, amber, red by health). Disabled metrics are omitted, and an exposed M.2 sensor channel with no valid reading displays N/A.
+- **Four overlay formats:** Compact groups related metrics; classic preserves the previous one-metric-per-row layout; **grid** lists one reading per row (`CPU 45%`, `CPU 62C`) with dim labels; **PC** lists them the same way in a PC-style card with a large FPS number, category-coloured labels and colour-coded values (green, amber, red by health). Disabled metrics are omitted, and an exposed M.2 sensor channel with no valid reading displays N/A.
 - **Standalone payload:** The controller and ShellUI renderer are packaged into one combined ELF.
 - **PS5 app shortcut:** Open PrefBar's built-in Control Center directly from the PS5 interface to customize the overlay on console.
 - **Customizable overlay:** Change text color and opacity, the shared black background and its independent opacity, font size, shadow, screen position, corner, layout, visibility, and which metric rows are displayed.
@@ -104,7 +104,7 @@ Configuration changes are automatically reloaded when a new game session starts.
 
 `grid` and `pc` are vertical cards, so `overlay_horizontal` does not apply to them. The `pc` layout is deliberately locked: it uses its own palette (`text_color` is ignored), always draws the text shadow and an accent edge, and keeps its own row rhythm. Position, font size, text and background opacity and the per-metric `show_*` switches still apply. Value colours follow fixed health bands: frame rate is green from 55 fps and amber from 30 fps; CPU load, fan and VRAM are amber from 70% and red from 90%; SoC and CPU temperatures are amber from 75 C and red from 90 C; M.2 is amber from 55 C and red from 70 C.
 
-`overlay_spacing=tight` (default), `normal` or `loose` sets the distance between stacked rows in the text and grid layouts.
+`overlay_spacing=tight` (default), `normal` or `loose` sets the distance between stacked rows in the text and grid layouts. A horizontal bar that is too long for one line wraps onto a second line before its text is shrunk.
 
 ### Horizontal overlay
 
