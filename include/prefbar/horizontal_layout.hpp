@@ -150,7 +150,8 @@ inline TableExtent layout_table(
     std::size_t groups,
     float column_gap,
     float row_gap,
-    TableCellOut* out) noexcept {
+    TableCellOut* out,
+    bool pack_after_first = false) noexcept {
 
     TableExtent extent;
     if (!cells || !group_first || !group_count || !out || groups == 0)
@@ -175,6 +176,19 @@ inline TableExtent layout_table(
         x += column_width[c] + (c + 1 < columns ? column_gap : 0.0f);
     }
     extent.width = x;
+    if (pack_after_first) {
+        /* Only the first column (labels) is shared. The rest of every row is laid
+         * out one cell after another with a small gap, so a wide reading in one
+         * row cannot push the readings of other rows apart. */
+        extent.width = 0.0f;
+        for (std::size_t g = 0; g < groups; ++g) {
+            float row_width = column_width[0];
+            for (std::size_t k = 1; k < group_count[g]; ++k)
+                row_width += column_gap + cells[group_first[g] + k].slot;
+            if (row_width > extent.width)
+                extent.width = row_width;
+        }
+    }
 
     float y = 0.0f;
     for (std::size_t g = 0; g < groups; ++g) {
@@ -188,7 +202,11 @@ inline TableExtent layout_table(
             const std::size_t col = k < kMaxTableColumns ? k : kMaxTableColumns - 1;
             const TableCellIn& cell = cells[group_first[g] + k];
             float cx = column_x[col];
-            if (cell.right) {
+            if (pack_after_first && k >= 1) {
+                cx = column_width[0] + column_gap;
+                for (std::size_t j = 1; j < k; ++j)
+                    cx += cells[group_first[g] + j].slot + column_gap;
+            } else if (cell.right) {
                 const float w = cell.current > 0.0f ? cell.current : cell.slot;
                 const float shift = column_width[col] - w;
                 cx += shift > 0.0f ? shift : 0.0f;

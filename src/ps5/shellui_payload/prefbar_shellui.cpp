@@ -2111,8 +2111,10 @@ void prefbar_draw_text() {
     const float card_pad_y = pc_layout ? 10.0f : 7.0f;
     if (table_layout) {
         if (group_count > 0) {
-            /* Columns come from each row's cell positions. Every cell hugs the left
-             * of its column, so a number gaining a digit only changes its own tail. */
+            /* Only the label column is shared between rows. The rest of each row is
+             * packed with one small gap, and every cell hugs its left edge, so a
+             * number gaining a digit only changes its own tail and a wide reading
+             * in one row cannot stretch the gaps of the others. */
             ::prefbar::TableCellIn table_in[PREFBAR_CELLS]{};
             ::prefbar::TableCellOut table_out[PREFBAR_CELLS]{};
             std::size_t first_of[PREFBAR_ROWS]{};
@@ -2130,11 +2132,11 @@ void prefbar_draw_text() {
                     cell_px, pc_layout ? ::prefbar::kSpacingTight : spacing);
                 table_in[c].right = false;   /* every cell hugs the left of its column */
             }
-            const float column_gap = static_cast<float>(requested_font) * (pc_layout ? 0.70f : 0.55f);
+            const float column_gap = static_cast<float>(requested_font) * (pc_layout ? 0.55f : 0.45f);
             const float row_gap = pc_layout ? static_cast<float>(requested_font) * 0.08f : 0.0f;
             const ::prefbar::TableExtent extent = ::prefbar::layout_table(
                 table_in, first_of, count_of, static_cast<std::size_t>(group_count),
-                column_gap, row_gap, table_out);
+                column_gap, row_gap, table_out, /*pack_after_first=*/true);
 
             const float origin_x = right_vertical_anchor
                 ? screen_width - mx - card_pad_x - extent.width

@@ -364,6 +364,26 @@ void test_fit_scale_prefers_wrapping_over_shrinking() {
     CHECK(prefbar::fit_wrap_scale(w, 4, 10, 1, 1.0f, 0.3f, 2) == 0.3f, "never below the minimum");
     CHECK(prefbar::fit_wrap_scale(w, 4, 10, 1000, 0.9f, 0.3f, 2) == 0.9f, "never above the target");
 }
+
+void test_packed_table_keeps_gaps_small_and_even() {
+    /* row 0: label | wide | small | small     row 1: label | small | small */
+    prefbar::TableCellIn cells[7] = {
+        {40, 40, 30, false}, {130, 130, 30, false}, {50, 50, 30, false}, {60, 60, 30, false},
+        {40, 40, 30, false}, {50, 50, 30, false}, {60, 60, 30, false},
+    };
+    const std::size_t first[2] = {0, 4};
+    const std::size_t count[2] = {4, 3};
+    prefbar::TableCellOut out[7];
+    const auto ext = prefbar::layout_table(cells, first, count, 2, 10.0f, 0.0f, out, true);
+    CHECK(out[0].x == 0 && out[4].x == 0, "labels stay in the shared first column");
+    CHECK(out[1].x == 50 && out[2].x == 50 + 130 + 10 && out[3].x == 50 + 130 + 10 + 50 + 10,
+          "row 0 is packed: each cell follows the previous one by one small gap");
+    CHECK(out[5].x == 50 && out[6].x == 50 + 50 + 10,
+          "a wide cell in row 0 must not push row 1's cells apart (got %.0f)", out[6].x);
+    CHECK(ext.width == 50 + 130 + 10 + 50 + 10 + 60, "extent is the widest packed row, got %.0f", ext.width);
+    const auto shared = prefbar::layout_table(cells, first, count, 2, 10.0f, 0.0f, out, false);
+    CHECK(shared.width > ext.width, "shared columns are wider than packed rows");
+}
 } // namespace
 
 int main() {
@@ -387,6 +407,7 @@ int main() {
     test_table_right_edge_is_stable_when_digits_change();
     test_table_big_cell_shares_the_row_baseline();
     test_table_is_safe_with_bad_input();
+    test_packed_table_keeps_gaps_small_and_even();
     test_wrap_keeps_everything_on_one_line_when_it_fits();
     test_wrap_starts_a_second_line_only_when_needed();
     test_fit_scale_prefers_wrapping_over_shrinking();
