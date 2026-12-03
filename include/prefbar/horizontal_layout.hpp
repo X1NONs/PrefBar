@@ -325,6 +325,9 @@ public:
         current_peak_.fill(0.0f);
         previous_peak_.fill(0.0f);
         window_start_.fill(0u);
+        fast_current_.fill(0.0f);
+        fast_previous_.fill(0.0f);
+        fast_start_.fill(0u);
     }
 
     /*
@@ -336,6 +339,21 @@ public:
      */
     void set_decay_window_ms(std::uint64_t window_ms) noexcept {
         decay_window_ms_ = window_ms;
+    }
+
+    /*
+     * Second, much shorter memory. A slot may never be more than `slack_px` wider
+     * than what the last two fast windows needed, however recently the slow
+     * window saw something wider. This releases the room reserved for a startup
+     * or loading-screen spike within seconds, while a value that flips between
+     * one and two digits (which differs by less than `slack_px`) keeps its slot
+     * and stays perfectly still. 0 disables the fast window.
+     */
+    void set_fast_window_ms(std::uint64_t window_ms) noexcept {
+        fast_window_ms_ = window_ms;
+    }
+    void set_slack_px(float slack_px) noexcept {
+        slack_px_ = slack_px > 0.0f ? slack_px : 0.0f;
     }
 
     /* A width that PUI really reported. It replaces any earlier estimate. */
@@ -352,6 +370,9 @@ public:
             current_peak_[index] = valid ? measured : 0.0f;
             previous_peak_[index] = 0.0f;
             window_start_[index] = now_ms;
+            fast_current_[index] = current_peak_[index];
+            fast_previous_[index] = 0.0f;
+            fast_start_[index] = now_ms;
         } else if (valid && !measured_[index]) {
             /* First real value: drop whatever the estimate had reserved. */
             widths_[index] = measured;
@@ -359,12 +380,24 @@ public:
             current_peak_[index] = measured;
             previous_peak_[index] = 0.0f;
             window_start_[index] = now_ms;
+            fast_current_[index] = measured;
+            fast_previous_[index] = 0.0f;
+            fast_start_[index] = now_ms;
         } else if (valid) {
             roll_window(index, now_ms);
+            roll_fast_window(index, now_ms);
             if (measured > current_peak_[index])
                 current_peak_[index] = measured;
-            const float peak = previous_peak_[index] > current_peak_[index]
+            if (measured > fast_current_[index])
+                fast_current_[index] = measured;
+            float peak = previous_peak_[index] > current_peak_[index]
                 ? previous_peak_[index] : current_peak_[index];
+            if (decay_window_ms_ && fast_window_ms_) {
+                const float recent = fast_previous_[index] > fast_current_[index]
+                    ? fast_previous_[index] : fast_current_[index];
+                if (recent + slack_px_ < peak)
+                    peak = recent + slack_px_;
+            }
             widths_[index] = decay_window_ms_ ? peak
                                               : (peak > widths_[index] ? peak : widths_[index]);
         }
@@ -402,6 +435,11 @@ public:
             peak *= factor;
         for (float& peak : previous_peak_)
             peak *= factor;
+        for (float& peak : fast_current_)
+            peak *= factor;
+        for (float& peak : fast_previous_)
+            peak *= factor;
+        slack_px_ *= factor;
     }
 
     float get(std::size_t index) const noexcept {
@@ -424,7 +462,27 @@ private:
         }
     }
 
+    void roll_fast_window(std::size_t index, std::uint64_t now_ms) noexcept {
+        if (!fast_window_ms_ || now_ms < fast_start_[index])
+            return;
+        const std::uint64_t elapsed = now_ms - fast_start_[index];
+        if (elapsed >= 2 * fast_window_ms_) {
+            fast_previous_[index] = 0.0f;
+            fast_current_[index] = 0.0f;
+            fast_start_[index] = now_ms;
+        } else if (elapsed >= fast_window_ms_) {
+            fast_previous_[index] = fast_current_[index];
+            fast_current_[index] = 0.0f;
+            fast_start_[index] = now_ms;
+        }
+    }
+
     std::uint64_t decay_window_ms_{0};
+    std::uint64_t fast_window_ms_{0};
+    float slack_px_{0.0f};
+    std::array<float, Count> fast_current_{};
+    std::array<float, Count> fast_previous_{};
+    std::array<std::uint64_t, Count> fast_start_{};
     std::array<float, Count> current_peak_{};
     std::array<float, Count> previous_peak_{};
     std::array<std::uint64_t, Count> window_start_{};

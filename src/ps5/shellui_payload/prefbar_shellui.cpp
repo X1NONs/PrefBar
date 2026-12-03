@@ -1790,7 +1790,8 @@ void prefbar_draw_text() {
         }
         /* A slot relaxes only after a calm spell, so one outlier reading cannot
          * leave a wide gap for the rest of the session. */
-        g_telemetry_width_cache.set_decay_window_ms(20000);
+        g_telemetry_width_cache.set_decay_window_ms(30000);
+        g_telemetry_width_cache.set_fast_window_ms(4000);
         prefbar_blank_rows();
         for (auto& h : g_telemetry_row_handle)
             remove_and_release_handle(root, h);
@@ -2028,6 +2029,13 @@ void prefbar_draw_text() {
                 static_cast<std::size_t>(c), signature, measured, prefbar_now_ms());
         }
     };
+    /* A slot may keep only a few pixels more room than recent readings needed
+     * (enough to absorb the small width noise of proportional digits); anything
+     * wider, such as a loading-screen spike, is released within seconds. A value
+     * that flips between one and two digits at least every few seconds still
+     * keeps its slot, because the recent window sees both widths. */
+    g_telemetry_width_cache.set_slack_px(
+        static_cast<float>(g_telemetry_layout.font > 0 ? g_telemetry_layout.font : requested_font) * 0.15f);
     measure_cells(g_telemetry_layout.font);
 
     int effective_font = g_telemetry_layout.font > 0

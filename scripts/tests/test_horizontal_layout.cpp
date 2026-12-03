@@ -384,6 +384,46 @@ void test_packed_table_keeps_gaps_small_and_even() {
     const auto shared = prefbar::layout_table(cells, first, count, 2, 10.0f, 0.0f, out, false);
     CHECK(shared.width > ext.width, "shared columns are wider than packed rows");
 }
+
+void test_spike_is_released_in_seconds_but_digit_flapping_stays_still() {
+    prefbar::StableWidthCache<1> cache;
+    cache.set_decay_window_ms(30000);
+    cache.set_fast_window_ms(4000);
+    cache.set_slack_px(14.0f);
+    const auto sig = 0x9u;
+    /* loading screen: a reading three digits wider than anything in gameplay */
+    CHECK(cache.reserve(0, sig, 160.0f, 0) == 160.0f, "the spike is reserved at once");
+    CHECK(cache.reserve(0, sig, 160.0f, 3000) == 160.0f, "still reserved while it is current");
+    /* gameplay starts: normal width only */
+    float w = 0;
+    for (std::uint64_t t = 4000; t <= 16000; t += 1000)
+        w = cache.reserve(0, sig, 100.0f, t);
+    CHECK(w <= 100.0f + 14.0f, "the spike is released within ~12 s, slot is %.0f", w);
+    CHECK(w >= 100.0f, "never narrower than the text");
+
+    /* a value flipping between two and three digits stays put forever */
+    prefbar::StableWidthCache<1> flap;
+    flap.set_decay_window_ms(30000);
+    flap.set_fast_window_ms(4000);
+    flap.set_slack_px(14.0f);
+    float first = 0;
+    int moves = 0;
+    for (int i = 0; i < 120; ++i) {
+        const float width = (i % 2) ? 114.0f : 100.0f;
+        const float slot = flap.reserve(0, sig, width, static_cast<std::uint64_t>(i) * 1000);
+        if (i == 0) first = slot;
+        if (slot != first) { ++moves; first = slot; }
+        CHECK(slot >= width, "slot must hold the text");
+    }
+    CHECK(moves <= 1, "one-digit flapping moved the slot %d times", moves);
+}
+
+void test_fast_window_is_off_by_default() {
+    prefbar::StableWidthCache<1> cache;
+    cache.set_decay_window_ms(30000);
+    CHECK(cache.reserve(0, 3u, 160.0f, 0) == 160.0f, "set");
+    CHECK(cache.reserve(0, 3u, 100.0f, 12000) == 160.0f, "without a fast window the slow window rules");
+}
 } // namespace
 
 int main() {
@@ -408,6 +448,8 @@ int main() {
     test_table_big_cell_shares_the_row_baseline();
     test_table_is_safe_with_bad_input();
     test_packed_table_keeps_gaps_small_and_even();
+    test_spike_is_released_in_seconds_but_digit_flapping_stays_still();
+    test_fast_window_is_off_by_default();
     test_wrap_keeps_everything_on_one_line_when_it_fits();
     test_wrap_starts_a_second_line_only_when_needed();
     test_fit_scale_prefers_wrapping_over_shrinking();
