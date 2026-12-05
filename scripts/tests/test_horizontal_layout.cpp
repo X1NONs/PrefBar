@@ -4,6 +4,7 @@
  * Host regression tests for stable telemetry row widths.
  */
 #include "prefbar/horizontal_layout.hpp"
+#include "prefbar/reading_slots.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -21,78 +22,10 @@ int failures = 0;
     } \
 } while (0)
 
-void test_widths_only_grow_during_updates() {
-    prefbar::StableWidthCache<3> cache;
-    CHECK(cache.reserve(0, 0xA1u, 120.0f) == 120.0f,
-          "first measurement should establish the slot width");
-    CHECK(cache.reserve(0, 0xA1u, 112.0f) == 120.0f,
-          "a shorter value must not shrink the slot");
-    CHECK(cache.reserve(0, 0xA1u, 126.0f) == 126.0f,
-          "a wider value must expand the slot");
-    CHECK(cache.reserve(0, 0xA1u, 118.0f) == 126.0f,
-          "the slot must remain stable after a wider value was observed");
-}
 
-void test_rows_have_independent_slots() {
-    prefbar::StableWidthCache<3> cache;
-    (void)cache.reserve(0, 0x10u, 100.0f);
-    (void)cache.reserve(1, 0x20u, 220.0f);
-    (void)cache.reserve(2, 0x30u, 80.0f);
-    CHECK(cache.get(0) == 100.0f, "row zero width should be independent");
-    CHECK(cache.get(1) == 220.0f, "row one width should be independent");
-    CHECK(cache.get(2) == 80.0f, "row two width should be independent");
-}
 
-void test_font_scaling_preserves_reserved_geometry() {
-    prefbar::StableWidthCache<2> cache;
-    (void)cache.reserve(0, 0x10u, 200.0f);
-    (void)cache.reserve(1, 0x20u, 100.0f);
-    cache.scale(0.5f);
-    CHECK(cache.get(0) == 100.0f && cache.get(1) == 50.0f,
-          "font fitting should scale cached widths proportionally");
-    CHECK(cache.reserve(0, 0x10u, 90.0f) == 100.0f,
-          "scaled cache should still retain the high-water width");
-    CHECK(cache.reserve(0, 0x10u, 105.0f) == 105.0f,
-          "new measurements should expand the scaled slot when necessary");
-}
 
-void test_row_signature_tracks_structure_not_values() {
-    const auto first = prefbar::stable_row_signature("FPS 59.8 | FT 9.9ms");
-    const auto wider = prefbar::stable_row_signature("FPS 100.0 | FT 10.0ms");
-    const auto different = prefbar::stable_row_signature("CPU: 72% | 70C");
-    CHECK(first == wider,
-          "numeric value changes should preserve the same row signature");
-    CHECK(first != different,
-          "a different metric row should receive a different signature");
 
-    prefbar::StableWidthCache<2> cache;
-    CHECK(cache.reserve(0, first, 180.0f) == 180.0f,
-          "first row identity should establish its width");
-    CHECK(cache.reserve(0, wider, 150.0f) == 180.0f,
-          "same row with changed values should keep its width");
-    CHECK(cache.reserve(0, different, 90.0f) == 90.0f,
-          "new row identity should discard an unrelated old slot width");
-}
-
-void test_vertical_right_anchor_uses_stable_slot() {
-    prefbar::StableWidthCache<1> cache;
-    const auto signature = prefbar::stable_row_signature("CPU: 72% | 70C | 2400MHz");
-
-    const float initial_width = cache.reserve(0, signature, 132.0f);
-    const float initial_x = prefbar::right_aligned_slot_x(1920.0f, 24.0f, initial_width);
-
-    const float expanded_width = cache.reserve(0, signature, 148.0f);
-    const float expanded_x = prefbar::right_aligned_slot_x(1920.0f, 24.0f, expanded_width);
-    CHECK(expanded_width == 148.0f && expanded_x < initial_x,
-          "a newly observed widest value may expand the reserved vertical slot");
-
-    const float shorter_width = cache.reserve(0, signature, 118.0f);
-    const float shorter_x = prefbar::right_aligned_slot_x(1920.0f, 24.0f, shorter_width);
-    CHECK(shorter_width == expanded_width,
-          "shorter compact vertical values must not shrink their slot");
-    CHECK(shorter_x == expanded_x,
-          "right-anchored vertical row position must not jitter after shrinking values");
-}
 
 void test_right_anchor_geometry_fails_safe() {
     CHECK(prefbar::right_aligned_slot_x(1920.0f, 24.0f, 1900.0f) == 24.0f,
@@ -107,24 +40,6 @@ void test_right_anchor_geometry_fails_safe() {
           "invalid negative margin should fail safely");
 }
 
-void test_reset_and_invalid_measurements() {
-    prefbar::StableWidthCache<1> cache;
-    (void)cache.reserve(0, 0x01u, 90.0f);
-    CHECK(cache.reserve(0, 0x01u, std::numeric_limits<float>::quiet_NaN()) == 90.0f,
-          "NaN measurements must not poison an existing slot");
-    CHECK(cache.reserve(0, 0x01u, std::numeric_limits<float>::infinity()) == 90.0f,
-          "infinite measurements must not poison an existing slot");
-    CHECK(cache.reserve(0, 0x01u, -1.0f) == 90.0f,
-          "negative measurements must not shrink an existing slot");
-    CHECK(cache.reserve(1, 0x02u, 50.0f) == 0.0f,
-          "out-of-range row indices must be rejected");
-    cache.scale(std::numeric_limits<float>::quiet_NaN());
-    CHECK(cache.get(0) == 90.0f,
-          "invalid scale factors must leave reserved widths unchanged");
-    cache.reset();
-    CHECK(cache.get(0) == 0.0f,
-          "reset should clear widths when the layout is rebuilt");
-}
 
 bool segment_is(const char* text, const prefbar::RowSegments& s,
                 std::size_t index, const char* expected) {
@@ -142,52 +57,7 @@ void test_compact_row_splits_into_independent_readings() {
     CHECK(segment_is(row, s, 2, "| 3500MHz"), "last reading keeps its separator");
 }
 
-void test_segment_signatures_ignore_digit_count() {
-    const char* narrow = "CPU: 9% | 62C | 800MHz";
-    const char* wide = "CPU: 100% | 100C | 3500MHz";
-    const auto a = prefbar::split_row_segments(narrow);
-    const auto b = prefbar::split_row_segments(wide);
-    CHECK(a.count == b.count && a.count == 3, "segment count must not depend on digits");
-    for (std::size_t i = 0; i < a.count; ++i) {
-        char left[96]{};
-        char right[96]{};
-        std::memcpy(left, narrow + a.begin[i], a.length[i]);
-        std::memcpy(right, wide + b.begin[i], b.length[i]);
-        CHECK(prefbar::stable_row_signature(left) == prefbar::stable_row_signature(right),
-              "segment %zu must keep one slot identity across digit changes", i);
-    }
-}
 
-void test_segment_slots_keep_following_readings_still() {
-    /* The 62C reading must stay put while the CPU percentage grows and shrinks. */
-    prefbar::StableWidthCache<3> cache;
-    const char* rows[] = {"CPU: 9% | 62C", "CPU: 45% | 62C", "CPU: 100% | 62C", "CPU: 7% | 62C"};
-    const float widths[][2] = {{70.0f, 48.0f}, {82.0f, 48.0f}, {96.0f, 48.0f}, {64.0f, 48.0f}};
-    float first_x = -1.0f;
-    for (int n = 0; n < 4; ++n) {
-        const auto s = prefbar::split_row_segments(rows[n]);
-        float x = 0.0f;
-        float second_x = 0.0f;
-        for (std::size_t i = 0; i < s.count; ++i) {
-            char text[96]{};
-            std::memcpy(text, rows[n] + s.begin[i], s.length[i]);
-            const float slot = cache.reserve(
-                i, prefbar::stable_row_signature(text), widths[n][i]);
-            if (i == 1)
-                second_x = x;
-            x += slot + prefbar::intra_row_gap(26);
-        }
-        if (n == 0) {
-            first_x = second_x;
-        } else if (n >= 2) {
-            CHECK(second_x >= first_x, "slots may only grow");
-        }
-        if (n == 3) {
-            CHECK(second_x == cache.get(0) + prefbar::intra_row_gap(26),
-                  "62C must not move when the CPU value shrinks again");
-        }
-    }
-}
 
 void test_segment_splitting_edge_cases() {
     CHECK(prefbar::split_row_segments(nullptr).count == 0, "null text has no segments");
@@ -219,25 +89,6 @@ void test_segment_splitting_edge_cases() {
 }
 
 
-void test_estimates_never_become_the_permanent_slot() {
-    prefbar::StableWidthCache<2> cache;
-    /* Width unreadable on the first frame: a generous estimate stands in. */
-    CHECK(cache.reserve_estimate(0, 0x11u, 240.0f) == 240.0f,
-          "an estimate may be used until a real width exists");
-    CHECK(cache.reserve_estimate(0, 0x11u, 250.0f) == 250.0f,
-          "estimates may still grow while nothing was measured");
-    /* The first real measurement replaces it, even though it is smaller. */
-    CHECK(cache.reserve(0, 0x11u, 190.0f) == 190.0f,
-          "a real width must replace the estimate instead of being capped by it");
-    CHECK(cache.reserve_estimate(0, 0x11u, 300.0f) == 190.0f,
-          "once measured, estimates are ignored");
-    CHECK(cache.reserve(0, 0x11u, 175.0f) == 190.0f,
-          "measured widths keep their high-water behaviour");
-    CHECK(cache.reserve(0, 0x11u, 205.0f) == 205.0f,
-          "measured widths still grow");
-    CHECK(cache.reserve_estimate(1, 0x22u, std::numeric_limits<float>::quiet_NaN()) == 0.0f,
-          "invalid estimates reserve nothing");
-}
 void test_line_pitch_is_tight_but_not_overlapping() {
     CHECK(prefbar::line_pitch(26) < 26.0f * 1.3f,
           "stacked rows must be closer than the old 1.3 em pitch");
@@ -245,29 +96,7 @@ void test_line_pitch_is_tight_but_not_overlapping() {
           "rows must stay further apart than one em so lines never touch");
 }
 
-void test_slots_relax_after_calm_but_never_while_in_use() {
-    prefbar::StableWidthCache<1> cache;
-    cache.set_decay_window_ms(10000);
-    const auto sig = 0x5u;
-    CHECK(cache.reserve(0, sig, 100.0f, 0) == 100.0f, "first reading sets the slot");
-    CHECK(cache.reserve(0, sig, 140.0f, 1000) == 140.0f, "a wider reading grows it at once");
-    /* narrow readings only: the 140 outlier stays reserved for two windows */
-    CHECK(cache.reserve(0, sig, 100.0f, 9000) == 140.0f, "no shrink inside the window");
-    CHECK(cache.reserve(0, sig, 100.0f, 15000) == 140.0f, "no shrink in the next window yet");
-    CHECK(cache.reserve(0, sig, 100.0f, 22000) == 140.0f, "still inside the second window");
-    CHECK(cache.reserve(0, sig, 100.0f, 26000) == 100.0f, "outlier forgotten after calm");
-    /* seen again: grows again immediately */
-    CHECK(cache.reserve(0, sig, 140.0f, 27000) == 140.0f, "outlier grows the slot back");
-    /* a continuously wide value never lets the slot shrink */
-    for (std::uint64_t t = 28000; t < 90000; t += 1000)
-        CHECK(cache.reserve(0, sig, 140.0f, t) == 140.0f, "stays wide while it is used");
-}
 
-void test_decay_disabled_keeps_high_water() {
-    prefbar::StableWidthCache<1> cache;
-    CHECK(cache.reserve(0, 7u, 150.0f, 0) == 150.0f, "set");
-    CHECK(cache.reserve(0, 7u, 90.0f, 10000000) == 150.0f, "default never shrinks");
-}
 
 void test_line_pitch_levels() {
     CHECK(prefbar::line_pitch(30, prefbar::kSpacingTight) < prefbar::line_pitch(30, prefbar::kSpacingNormal),
@@ -385,71 +214,168 @@ void test_packed_table_keeps_gaps_small_and_even() {
     CHECK(shared.width > ext.width, "shared columns are wider than packed rows");
 }
 
-void test_spike_is_released_in_seconds_but_digit_flapping_stays_still() {
-    prefbar::StableWidthCache<1> cache;
-    cache.set_decay_window_ms(30000);
-    cache.set_fast_window_ms(4000);
-    cache.set_slack_px(14.0f);
-    const auto sig = 0x9u;
-    /* loading screen: a reading three digits wider than anything in gameplay */
-    CHECK(cache.reserve(0, sig, 160.0f, 0) == 160.0f, "the spike is reserved at once");
-    CHECK(cache.reserve(0, sig, 160.0f, 3000) == 160.0f, "still reserved while it is current");
-    /* gameplay starts: normal width only */
-    float w = 0;
-    for (std::uint64_t t = 4000; t <= 16000; t += 1000)
-        w = cache.reserve(0, sig, 100.0f, t);
-    CHECK(w <= 100.0f + 14.0f, "the spike is released within ~12 s, slot is %.0f", w);
-    CHECK(w >= 100.0f, "never narrower than the text");
 
-    /* a value flipping between two and three digits stays put forever */
-    prefbar::StableWidthCache<1> flap;
-    flap.set_decay_window_ms(30000);
-    flap.set_fast_window_ms(4000);
-    flap.set_slack_px(14.0f);
-    float first = 0;
-    int moves = 0;
-    for (int i = 0; i < 120; ++i) {
-        const float width = (i % 2) ? 114.0f : 100.0f;
-        const float slot = flap.reserve(0, sig, width, static_cast<std::uint64_t>(i) * 1000);
-        if (i == 0) first = slot;
-        if (slot != first) { ++moves; first = slot; }
-        CHECK(slot >= width, "slot must hold the text");
-    }
-    CHECK(moves <= 1, "one-digit flapping moved the slot %d times", moves);
+
+/* ---- reading slots ---------------------------------------------------------- */
+int missing_digits(const char* text) { return prefbar::analyze_reading(text).extra_digits; }
+
+void test_capacity_follows_the_unit() {
+    struct Case { const char* text; int missing; };
+    const Case cases[] = {
+        {"CPU: 42%", 1}, {"CPU: 100%", 0}, {"CPU: 5%", 2},
+        {"FPS 59.9", 1}, {"FPS 100.0", 0}, {"FPS 5.0", 2},
+        {"FT 16.7ms", 0}, {"FT 9.9ms", 1},
+        {"1%L 55.0", 1}, {"1%L 5.0", 2},          /* the 1 is part of the label */
+        {"| 61C", 0}, {"| 7C", 1}, {"SoC: 61C", 0},
+        {"| 3500MHz", 0}, {"| 800MHz", 1}, {"| 2230MHz", 0},
+        {"MEM: RAM 8420/16384MB", 1},              /* both numbers share MB */
+        {"VRAM 58%", 1}, {"FAN 44%", 1},
+        {"PWR 118W", 0}, {"PWR 95W", 1},
+        {"M.2 43C", 0}, {"M.2 N/A", 0},            /* the 2 is part of the label */
+        {"7.6/11.7G", 1}, {"60", 1}, {"240", 0},
+        {"N/A", 0}, {"--", 0}, {"", 0},
+    };
+    for (const Case& c : cases)
+        CHECK(missing_digits(c.text) == c.missing, "'%s' is missing %d digits, expected %d",
+              c.text, missing_digits(c.text), c.missing);
 }
 
-void test_fast_window_is_off_by_default() {
-    prefbar::StableWidthCache<1> cache;
-    cache.set_decay_window_ms(30000);
-    CHECK(cache.reserve(0, 3u, 160.0f, 0) == 160.0f, "set");
-    CHECK(cache.reserve(0, 3u, 100.0f, 12000) == 160.0f, "without a fast window the slow window rules");
+void test_a_field_has_one_template_whatever_it_shows() {
+    const char* groups[][4] = {
+        {"CPU: 5%", "CPU: 45%", "CPU: 100%", nullptr},
+        {"FPS 5.0", "FPS 59.9", "FPS 100.0", nullptr},
+        {"FT 9.9ms", "FT 16.7ms", "FT 99.9ms", nullptr},
+        {"1%L 5.0", "1%L 55.0", "1%L 100.0", nullptr},
+        {"| 61C", "| 7C", "| 99C", nullptr},
+        {"| 800MHz", "| 3500MHz", nullptr, nullptr},
+        {"M.2 9C", "M.2 43C", "M.2 99C", nullptr},
+        {"PWR 5W", "PWR 118W", nullptr, nullptr},
+        {"MEM: RAM 900/16384MB", "MEM: RAM 8420/16384MB", "MEM: RAM 16384/16384MB", nullptr},
+        {"7.6/11.7G", "10.2/11.7G", nullptr, nullptr},
+        {"60", "9", "240", nullptr},
+    };
+    for (const auto& g : groups) {
+        const auto first = prefbar::analyze_reading(g[0]).template_hash;
+        for (int i = 1; i < 4 && g[i]; ++i)
+            CHECK(prefbar::analyze_reading(g[i]).template_hash == first,
+                  "'%s' and '%s' must share one template", g[0], g[i]);
+    }
+}
+
+void test_different_fields_do_not_share_a_template() {
+    const char* all[] = {"CPU: 45%", "VRAM 58%", "FAN 44%", "| 61C", "M.2 43C", "PWR 118W",
+                         "| 3500MHz", "FT 16.7ms", "FPS 59.9", "N/A", "--"};
+    const int n = static_cast<int>(sizeof all / sizeof all[0]);
+    for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j)
+            CHECK(prefbar::analyze_reading(all[i]).template_hash != prefbar::analyze_reading(all[j]).template_hash,
+                  "'%s' and '%s' must not share a template", all[i], all[j]);
+}
+
+void test_a_value_past_its_limit_gets_its_own_template() {
+    const auto spike = prefbar::analyze_reading("FT 1234.5ms");
+    CHECK(spike.extra_digits == 0, "a four-digit frametime is not short of anything");
+    CHECK(spike.template_hash != prefbar::analyze_reading("FT 16.7ms").template_hash,
+          "it must not overwrite the normal frametime slot");
+    CHECK(prefbar::analyze_reading("| 100C").template_hash != prefbar::analyze_reading("| 61C").template_hash,
+          "a three-digit temperature has its own slot");
+    CHECK(prefbar::analyze_reading("FT 111.1ms").template_hash != prefbar::analyze_reading("FT 16.7ms").template_hash,
+          "so does a loading-screen frametime");
+}
+
+void test_shape_changes_exactly_when_the_digit_count_does() {
+    CHECK(prefbar::analyze_reading("CPU: 45%").shape_hash == prefbar::analyze_reading("CPU: 12%").shape_hash,
+          "same digit count, same shape");
+    CHECK(prefbar::analyze_reading("CPU: 45%").shape_hash != prefbar::analyze_reading("CPU: 100%").shape_hash,
+          "another digit count, another shape");
+    CHECK(prefbar::analyze_reading("45%").shape_hash != prefbar::analyze_reading("45C").shape_hash,
+          "another unit, another shape");
+}
+
+void test_padded_text_has_the_same_width_for_every_value() {
+    const auto small = prefbar::analyze_reading("CPU: 5%");
+    const auto large = prefbar::analyze_reading("CPU: 100%");
+    CHECK(std::strcmp(small.padded, "CPU: 000%") == 0, "padded text is '%s'", small.padded);
+    CHECK(prefbar::model_width(small.padded, 26) == prefbar::model_width(large.padded, 26),
+          "worst-case width must not depend on the value");
+    CHECK(prefbar::model_width("45%", 26) == prefbar::model_width("98%", 26), "digits are equally wide");
+    CHECK(prefbar::model_width(nullptr, 26) == 0.0f, "null text");
+}
+
+void test_slot_table_writes_once() {
+    prefbar::SlotTable<8> table;
+    CHECK(table.get(5) == 0.0f, "unknown key");
+    table.set(5, 100.0f);
+    table.set(5, 150.0f);
+    CHECK(table.get(5) == 100.0f, "a stored slot never changes");
+    table.set(13, 70.0f);   /* collides with 5 in an 8 entry table */
+    CHECK(table.get(13) == 70.0f && table.get(5) == 100.0f, "collisions keep both");
+    for (std::uint32_t k = 100; k < 140; ++k)
+        table.set(k, static_cast<float>(k));
+    CHECK(table.get(139) == 139.0f, "a full table is cleared and keeps working");
+}
+
+void test_analysis_is_safe_with_odd_input() {
+    CHECK(prefbar::analyze_reading(nullptr).extra_digits == 0, "null text");
+    char longtext[300];
+    std::memset(longtext, '7', sizeof longtext - 1);
+    longtext[sizeof longtext - 1] = '\0';
+    const auto r = prefbar::analyze_reading(longtext);
+    CHECK(std::strlen(r.padded) < prefbar::kMaxReadingText, "long text never overflows the padded buffer");
+    const auto d = prefbar::analyze_reading("123456789012345");
+    CHECK(d.extra_digits == 0, "a long run of digits is already past any limit");
+    CHECK(prefbar::analyze_reading("%L 5").extra_digits == 2, "stray punctuation does not confuse the scan");
+    /* the large headline FPS number reserves two digits, other plain numbers three */
+    CHECK(prefbar::analyze_reading("60", 2).extra_digits == 0, "a two-digit headline is not short of anything");
+    CHECK(prefbar::analyze_reading("9", 2).extra_digits == 1, "one digit is short by one");
+    CHECK(prefbar::analyze_reading("60", 2).template_hash != prefbar::analyze_reading("60", 3).template_hash,
+          "different limits are different slots");
+    CHECK(prefbar::analyze_reading("CPU: 45%", 2).extra_digits == 1, "units keep their own limit");
+}
+
+void test_headline_number_does_not_widen_the_shared_column() {
+    /* headline: big | label | value     rows below: label | value */
+    auto build = [](float big_slot, prefbar::TableCellOut* out) {
+        prefbar::TableCellIn cells[5] = {
+            {big_slot, big_slot, 48, false, true}, {40, 40, 30, false}, {60, 60, 30, false},
+            {44, 44, 30, false}, {70, 70, 30, false},
+        };
+        const std::size_t first[2] = {0, 3};
+        const std::size_t count[2] = {3, 2};
+        return prefbar::layout_table(cells, first, count, 2, 10.0f, 0.0f, out, true);
+    };
+    prefbar::TableCellOut two[5], three[5];
+    build(50, two);
+    build(75, three);
+    CHECK(two[3].x == three[3].x && two[4].x == three[4].x,
+          "rows below the headline must not move when the headline gains a digit (%.0f vs %.0f)",
+          two[4].x, three[4].x);
+    CHECK(three[1].x == two[1].x + 25, "the headline row's own cells follow its slot");
+    CHECK(two[1].x == 50 + 10, "the label after the headline sits right after its slot");
+    CHECK(two[4].x == 44 + 10, "other rows use the label column only");
 }
 } // namespace
 
 int main() {
-    test_widths_only_grow_during_updates();
-    test_rows_have_independent_slots();
-    test_font_scaling_preserves_reserved_geometry();
-    test_row_signature_tracks_structure_not_values();
-    test_vertical_right_anchor_uses_stable_slot();
     test_right_anchor_geometry_fails_safe();
-    test_reset_and_invalid_measurements();
     test_compact_row_splits_into_independent_readings();
-    test_segment_signatures_ignore_digit_count();
-    test_segment_slots_keep_following_readings_still();
     test_segment_splitting_edge_cases();
-    test_estimates_never_become_the_permanent_slot();
     test_line_pitch_is_tight_but_not_overlapping();
-    test_slots_relax_after_calm_but_never_while_in_use();
-    test_decay_disabled_keeps_high_water();
     test_line_pitch_levels();
     test_table_columns_and_alignment();
     test_table_right_edge_is_stable_when_digits_change();
     test_table_big_cell_shares_the_row_baseline();
     test_table_is_safe_with_bad_input();
+    test_headline_number_does_not_widen_the_shared_column();
+    test_capacity_follows_the_unit();
+    test_a_field_has_one_template_whatever_it_shows();
+    test_different_fields_do_not_share_a_template();
+    test_a_value_past_its_limit_gets_its_own_template();
+    test_shape_changes_exactly_when_the_digit_count_does();
+    test_padded_text_has_the_same_width_for_every_value();
+    test_slot_table_writes_once();
+    test_analysis_is_safe_with_odd_input();
     test_packed_table_keeps_gaps_small_and_even();
-    test_spike_is_released_in_seconds_but_digit_flapping_stays_still();
-    test_fast_window_is_off_by_default();
     test_wrap_keeps_everything_on_one_line_when_it_fits();
     test_wrap_starts_a_second_line_only_when_needed();
     test_fit_scale_prefers_wrapping_over_shrinking();

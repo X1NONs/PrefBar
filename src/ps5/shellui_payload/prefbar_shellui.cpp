@@ -13,6 +13,7 @@
 #include "prefbar/telemetry_wire.h"
 #include "prefbar/touchpad_toggle.hpp"
 #include "prefbar/horizontal_layout.hpp"
+#include "prefbar/reading_slots.hpp"
 
 extern "C" {
 int scePadOpen(int user_id, int type, int index, const void* param);
@@ -211,7 +212,11 @@ struct TelemetryLayout {
     bool valid;
 };
 TelemetryLayout g_telemetry_layout{};
-::prefbar::StableWidthCache<PREFBAR_CELLS> g_telemetry_width_cache{};
+/* Width of each reading's worst case, by text shape and font size. A slot is
+ * measured once and never changes (see prefbar/reading_slots.hpp). */
+::prefbar::SlotTable<128> g_slot_table{};
+float g_model_scale = 1.0f;   /* how the rough glyph model compares with the real font */
+std::uint32_t g_cell_shape_key[PREFBAR_CELLS]{};   /* shape and size last seen in each cell */
 std::atomic<bool> g_telemetry_draw_busy{false};   /* the draw routine must never run twice at once */
 int g_row_rebuild_count = 0;
 
@@ -799,13 +804,6 @@ bool set_property_object(
 bool set_label_font(MonoClass* label_class, MonoObject* label, MonoObject* font) {
     return label_class && label && font &&
            set_property_object(label_class, label, "Font", font);
-}
-
-float estimated_label_width(const char* text, int font_px) {
-    return text
-        ? static_cast<float>(std::strlen(text)) *
-              static_cast<float>(font_px) * 0.62f
-        : 0.0f;
 }
 
 MonoObject* managed_target(std::uint32_t handle) {
@@ -1781,17 +1779,15 @@ void prefbar_draw_text() {
         : my;
 
     if (rebuild) {
-        g_telemetry_width_cache.reset();
+        g_slot_table.clear();
+        g_model_scale = 1.0f;
         g_telemetry_prev_cells = 0;
         for (int i = 0; i < PREFBAR_CELLS; ++i) {
             g_telemetry_cell_x[i] = std::nanf("");
             g_telemetry_cell_y[i] = std::nanf("");
             g_telemetry_cell_style[i] = 0xFF;
+            g_cell_shape_key[i] = 0;
         }
-        /* A slot relaxes only after a calm spell, so one outlier reading cannot
-         * leave a wide gap for the rest of the session. */
-        g_telemetry_width_cache.set_decay_window_ms(30000);
-        g_telemetry_width_cache.set_fast_window_ms(4000);
         prefbar_blank_rows();
         for (auto& h : g_telemetry_row_handle)
             remove_and_release_handle(root, h);
@@ -2001,41 +1997,60 @@ void prefbar_draw_text() {
     float current_width[PREFBAR_CELLS]{};   /* width of the text right now */
     static bool width_warning_logged = false;
 
-    /* Measure via PUI and retain each reading's high-water width. */
+    /* Every reading gets a slot as wide as its worst case: its text padded to the
+     * digit count its unit can reach. That is a property of the text's shape, not
+     * of earlier values, so slots need no learning period, never relax, and never
+     * move anything. The PS5 UI font draws every digit equally wide, so a width
+     * measured for one value of a shape holds for all of them.
+     *
+     * Label.Width may still describe the previous text for a moment after the text
+     * changes, so a measurement is only trusted once the shape (and size) matches
+     * the previous update. Until then a rough glyph model stands in. */
     const auto measure_cells = [&](int estimate_font) {
         for (int c = 0; c < cell_count; ++c) {
             if (!labels[c])
                 continue;
+            const int px = cell_font_px(c, estimate_font);
+            /* The large FPS number reserves two digits, so it stays at the card's
+             * left edge with its label beside it; other plain numbers reserve three. */
+            const ::prefbar::ReadingShape shape = ::prefbar::analyze_reading(
+                cell_text[c], table_layout && prefbar_style_is_big(cell_style[c]) ? 2 : 3);
+            const std::uint32_t slot_key =
+                shape.template_hash * 31u + static_cast<std::uint32_t>(px);
+            const std::uint32_t shape_key =
+                shape.shape_hash * 31u + static_cast<std::uint32_t>(px);
+
             float measured = 0.0f;
-            const std::uint32_t signature =
-                ::prefbar::stable_row_signature(cell_text[c]);
-            if (!read_float_property(label_class, labels[c], "Width", &measured) ||
-                !std::isfinite(measured) || measured <= 0.0f) {
-                /* Not reported yet (typically the first frame after a label
-                 * was created). The estimate overshoots, so it only stands in
-                 * until a real width arrives and is never kept as the slot. */
-                current_width[c] = 0.0f;
-                slot[c] = g_telemetry_width_cache.reserve_estimate(
-                    static_cast<std::size_t>(c), signature,
-                    estimated_label_width(cell_text[c], cell_font_px(c, estimate_font)));
-                if (!width_warning_logged) {
-                    log_line("prefbar: PUI Label.Width unavailable; using guarded width estimate");
-                    width_warning_logged = true;
-                }
-                continue;
+            const bool have = read_float_property(label_class, labels[c], "Width", &measured) &&
+                std::isfinite(measured) && measured > 0.0f;
+            current_width[c] = have ? measured : 0.0f;
+            if (!have && !width_warning_logged) {
+                log_line("prefbar: PUI Label.Width unavailable; using the glyph model");
+                width_warning_logged = true;
             }
-            current_width[c] = measured;
-            slot[c] = g_telemetry_width_cache.reserve(
-                static_cast<std::size_t>(c), signature, measured, prefbar_now_ms());
+
+            float reserved = g_slot_table.get(slot_key);
+            if (reserved <= 0.0f && have && cell_text[c][0] && g_cell_shape_key[c] == shape_key) {
+                /* Same shape as the last update: the width belongs to this text.
+                 * Add the digits it is short of, and keep the result for good. */
+                reserved = measured + static_cast<float>(shape.extra_digits) *
+                    ::prefbar::kDigitEm * static_cast<float>(px);
+                g_slot_table.set(slot_key, reserved);
+                const float model = ::prefbar::model_width(shape.padded, static_cast<float>(px));
+                if (model > 0.0f) {
+                    float ratio = reserved / model;
+                    ratio = ratio < 0.6f ? 0.6f : (ratio > 1.6f ? 1.6f : ratio);
+                    g_model_scale = 0.8f * g_model_scale + 0.2f * ratio;
+                }
+            }
+            g_cell_shape_key[c] = shape_key;
+            if (reserved <= 0.0f)
+                reserved = ::prefbar::model_width(shape.padded, static_cast<float>(px)) * g_model_scale;
+            /* A reading past its limit still gets the room it needs. */
+            slot[c] = (have && measured > reserved) ? measured : reserved;
+
         }
     };
-    /* A slot may keep only a few pixels more room than recent readings needed
-     * (enough to absorb the small width noise of proportional digits); anything
-     * wider, such as a loading-screen spike, is released within seconds. A value
-     * that flips between one and two digits at least every few seconds still
-     * keeps its slot, because the recent window sees both widths. */
-    g_telemetry_width_cache.set_slack_px(
-        static_cast<float>(g_telemetry_layout.font > 0 ? g_telemetry_layout.font : requested_font) * 0.15f);
     measure_cells(g_telemetry_layout.font);
 
     int effective_font = g_telemetry_layout.font > 0
@@ -2071,7 +2086,6 @@ void prefbar_draw_text() {
         if (fitted_font < 10)
             fitted_font = 10;
 
-        const int previous_effective_font = effective_font;
         if (fitted_font != effective_font) {
             MonoObject* fit_font = create_font(fitted_font);
             if (fit_font && label_class) {
@@ -2087,9 +2101,6 @@ void prefbar_draw_text() {
                 if (font_applied) {
                     effective_font = fitted_font;
                     g_telemetry_layout.font = effective_font;
-                    g_telemetry_width_cache.scale(
-                        static_cast<float>(effective_font) /
-                        static_cast<float>(previous_effective_font));
                     for (int c = 0; c < cell_count; ++c) {
                         if (labels[c])
                             (void)set_label_text(labels[c], cell_text[c]);
@@ -2139,6 +2150,7 @@ void prefbar_draw_text() {
                 table_in[c].height = ::prefbar::line_pitch(
                     cell_px, pc_layout ? ::prefbar::kSpacingTight : spacing);
                 table_in[c].right = false;   /* every cell hugs the left of its column */
+                table_in[c].own_column = prefbar_style_is_big(cell_style[c]);
             }
             const float column_gap = static_cast<float>(requested_font) * (pc_layout ? 0.55f : 0.45f);
             const float row_gap = pc_layout ? static_cast<float>(requested_font) * 0.08f : 0.0f;
