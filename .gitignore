@@ -1,3 +1,4 @@
 .DS_Store
 /build-ps5/
+/build-host/
 /dist/
