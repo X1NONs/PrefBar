@@ -102,7 +102,7 @@ inline bool at_boundary(char c) noexcept {
 }
 
 /* Integer digits a reading can have, from the unit that follows it. */
-inline int capacity_for_unit(const char* unit, int plain_capacity) noexcept {
+inline int capacity_for_unit(const char* unit, int plain_capacity, int percent_capacity) noexcept {
     if (starts_with(unit, "MHz"))
         return 4;
     if (starts_with(unit, "MB"))
@@ -114,7 +114,7 @@ inline int capacity_for_unit(const char* unit, int plain_capacity) noexcept {
     if (starts_with(unit, "ms"))
         return 2;
     if (unit[0] == '%')
-        return 3;
+        return percent_capacity;
     if (unit[0] == 'C' && at_boundary(unit[1]))
         return 2;
     if (unit[0] == 'W' && at_boundary(unit[1]))
@@ -126,7 +126,15 @@ inline int capacity_for_unit(const char* unit, int plain_capacity) noexcept {
 
 }  // namespace detail
 
-inline ReadingShape analyze_reading(const char* text, int plain_capacity = 3) noexcept {
+/*
+ * `plain_capacity` is how many digits a number without a unit (a frame rate)
+ * reserves, `percent_capacity` the same for a percentage. The compact and classic
+ * text layouts pass 2 for both, because that is what those fields show in play
+ * and a third digit would sit as a visible gap in front of every separator.
+ * Reaching 100 then moves its own row once instead of being pre-reserved.
+ */
+inline ReadingShape analyze_reading(
+    const char* text, int plain_capacity = 3, int percent_capacity = 3) noexcept {
     ReadingShape shape;
     std::uint32_t shape_hash = 2166136261u;
     std::uint32_t template_hash = 2166136261u;
@@ -164,7 +172,7 @@ inline ReadingShape analyze_reading(const char* text, int plain_capacity = 3) no
             /* "8420/16384MB": both numbers share the unit after the second. */
             if (*unit == '/' && detail::is_digit(unit[1]))
                 unit = detail::skip_number(unit + 1);
-            capacity = detail::capacity_for_unit(unit, plain_capacity);
+            capacity = detail::capacity_for_unit(unit, plain_capacity, percent_capacity);
             if (capacity < integer_digits)
                 capacity = integer_digits;
         }

@@ -2012,9 +2012,13 @@ void prefbar_draw_text() {
                 continue;
             const int px = cell_font_px(c, estimate_font);
             /* The large FPS number reserves two digits, so it stays at the card's
-             * left edge with its label beside it; other plain numbers reserve three. */
+             * left edge with its label beside it. Compact and classic rows reserve
+             * two digits for frame rates and percentages, what they show in play;
+             * the grid and PC card reserve three. */
             const ::prefbar::ReadingShape shape = ::prefbar::analyze_reading(
-                cell_text[c], table_layout && prefbar_style_is_big(cell_style[c]) ? 2 : 3);
+                cell_text[c],
+                (!table_layout || prefbar_style_is_big(cell_style[c])) ? 2 : 3,
+                table_layout ? 3 : 2);
             const std::uint32_t slot_key =
                 shape.template_hash * 31u + static_cast<std::uint32_t>(px);
             const std::uint32_t shape_key =

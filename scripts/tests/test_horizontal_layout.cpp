@@ -354,6 +354,25 @@ void test_headline_number_does_not_widen_the_shared_column() {
     CHECK(two[1].x == 50 + 10, "the label after the headline sits right after its slot");
     CHECK(two[4].x == 44 + 10, "other rows use the label column only");
 }
+
+void test_text_layouts_reserve_two_digits_for_rates_and_percentages() {
+    const auto text = [](const char* s) { return prefbar::analyze_reading(s, 2, 2); };
+    CHECK(text("CPU: 42%").extra_digits == 0 && text("FPS 59.9").extra_digits == 0 &&
+              text("1%L 55.0").extra_digits == 0 && text("VRAM 58%").extra_digits == 0,
+          "what a text row normally shows reserves nothing extra");
+    CHECK(text("CPU: 5%").extra_digits == 1, "a single digit is short by one");
+    CHECK(text("CPU: 100%").template_hash != text("CPU: 42%").template_hash &&
+              text("FPS 100.0").template_hash != text("FPS 59.9").template_hash,
+          "reaching 100 gets its own slot");
+    CHECK(text("CPU: 100%").extra_digits == 0, "and is not short of anything");
+    CHECK(text("| 3500MHz").extra_digits == 0 && text("MEM: RAM 8420/16384MB").extra_digits == 1,
+          "other units keep their limits");
+    /* the grid and PC card keep three digits */
+    CHECK(prefbar::analyze_reading("CPU: 42%").extra_digits == 1 &&
+              prefbar::analyze_reading("CPU: 42%").template_hash ==
+                  prefbar::analyze_reading("CPU: 100%").template_hash,
+          "the default profile still reserves three");
+}
 } // namespace
 
 int main() {
@@ -368,6 +387,7 @@ int main() {
     test_table_is_safe_with_bad_input();
     test_headline_number_does_not_widen_the_shared_column();
     test_capacity_follows_the_unit();
+    test_text_layouts_reserve_two_digits_for_rates_and_percentages();
     test_a_field_has_one_template_whatever_it_shows();
     test_different_fields_do_not_share_a_template();
     test_a_value_past_its_limit_gets_its_own_template();
