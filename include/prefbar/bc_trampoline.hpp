@@ -47,10 +47,11 @@ inline size_t emit_rel8(std::vector<uint8_t>& out, uint8_t opcode) {
 
 inline void patch_rel8(std::vector<uint8_t>& out, size_t displacement,
                        size_t target) {
-    const auto relative = static_cast<int64_t>(target) -
-                          static_cast<int64_t>(displacement + 1);
+    const auto relative = static_cast<std::int64_t>(target) -
+                          static_cast<std::int64_t>(displacement + 1);
     assert(relative >= -128 && relative <= 127);
-    out[displacement] = static_cast<uint8_t>(static_cast<int8_t>(relative));
+    out[displacement] = static_cast<uint8_t>(
+        static_cast<std::int8_t>(relative));
 }
 
 /* kind 0/1: (rdi=count,rsi=addrs,rdx=sizes)
