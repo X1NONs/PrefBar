@@ -512,8 +512,13 @@ inline bool pick_depth_mode(const ScanResult &res, uint16_t *w, uint16_t *h) {
       if (vote.src != src || vote.depth_w < vote.w ||
           vote.depth_h < vote.h)
         continue;
-      if (vote.depth_w - vote.w <= 7u &&
-          vote.depth_h - vote.h <= 7u) {
+      const uint32_t depth_pad_w =
+          static_cast<uint32_t>(vote.depth_w) -
+          static_cast<uint32_t>(vote.w);
+      const uint32_t depth_pad_h =
+          static_cast<uint32_t>(vote.depth_h) -
+          static_cast<uint32_t>(vote.h);
+      if (depth_pad_w <= 7u && depth_pad_h <= 7u) {
         *w = vote.w;
         *h = vote.h;
         return true;

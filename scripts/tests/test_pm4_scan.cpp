@@ -54,9 +54,10 @@ void set_scene_state(std::vector<uint32_t>& out, uint32_t render_w,
 }
 using Memory = std::map<uint64_t, std::vector<uint32_t>>;
 auto make_reader(const Memory& memory) {
-  return [&memory](uint64_t va, uint32_t* dst, uint32_t dwords) {
+  const Memory* memory_ptr = &memory;
+  return [memory_ptr](uint64_t va, uint32_t* dst, uint32_t dwords) {
     const uint64_t bytes = static_cast<uint64_t>(dwords) * sizeof(uint32_t);
-    for (const auto& entry : memory) {
+    for (const auto& entry : *memory_ptr) {
       const uint64_t base = entry.first;
       const uint64_t length =
           static_cast<uint64_t>(entry.second.size()) * sizeof(uint32_t);
