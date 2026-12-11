@@ -29,6 +29,7 @@ constexpr useconds_t kBurstGapUs = 4000;
 constexpr uint64_t kWindowNs = 3ULL * kSecond;
 constexpr uint64_t kHoldNs = 10ULL * kSecond;
 constexpr uint64_t kVideoRetryNs = 5ULL * kSecond;
+constexpr uint64_t kVideoRefreshNs = 30ULL * kSecond;
 constexpr uint64_t kShadowBytes =
     static_cast<uint64_t>(cs::kShadowDwords) * sizeof(uint32_t);
 constexpr uint64_t kPtePresent = 1ULL;
@@ -179,13 +180,14 @@ bool copyout_physical(const DmapContext& context, uint64_t physical,
 bool load_video_out_api() {
     if (g_video_api.attempted)
         return g_video_api.open && g_video_api.status && g_video_api.close;
-    g_video_api.attempted = true;
-
     const int module = sceKernelLoadStartModule(
         "/system/common/lib/libSceVideoOut.sprx", 0, nullptr, 0, nullptr, nullptr);
     if (module < 0)
         return false;
 
+    /* A failed module load is transient on some startup paths; let the caller's
+     * five-second retry try again. Once loaded, cache the resolved API. */
+    g_video_api.attempted = true;
     const uint32_t handle = static_cast<uint32_t>(module);
     g_video_api.open = reinterpret_cast<VideoOutApi::Open>(
         kernel_dynlib_dlsym(-1, handle, "sceVideoOutOpen"));
@@ -221,11 +223,13 @@ bool read_video_out(uint16_t* width, uint16_t* height) {
 }
 
 void refresh_video_out(uint64_t now_ns) {
-    if (g_video_out.valid || now_ns < g_video_out.next_try_ns)
+    if (now_ns < g_video_out.next_try_ns)
         return;
-    g_video_out.next_try_ns = now_ns + kVideoRetryNs;
+    g_video_out.next_try_ns = now_ns +
+        (g_video_out.valid ? kVideoRefreshNs : kVideoRetryNs);
     uint16_t width = 0, height = 0;
     if (read_video_out(&width, &height)) {
+        /* Keep the last good mode if an open fails while the game owns the port. */
         g_video_out.valid = true;
         g_video_out.width = width;
         g_video_out.height = height;
