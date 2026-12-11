@@ -313,6 +313,10 @@ The current `game-render` implementation now has the following source-level chan
   are reported explicitly.
 - A host test executes the generated x86-64 trampoline for all four register
   layouts, including count clamping, null arrays, and a busy capture slot.
+- The PM4 scanner preserves register state across indirect buffers and all DCB
+  roots in one submit. PS4 GCN `DB_Z_INFO` / `DB_DEPTH_SIZE` votes reject
+  viewport/scissor extents that do not match an active depth surface, allowing
+  the depth target's 8-pixel tile padding.
 
 **This is not yet a claim of working PS4 BC RENDER.** The following still require
 verification on the target console:
@@ -322,7 +326,7 @@ verification on the target console:
 3. Confirm the selected GNM export's ABI and that the prologue is suitable.
 4. Confirm that submitted GPU DCB addresses are also readable as BC-process VAs.
    If they are not, the Orbis GPU-to-CPU mapping is still required.
-5. Calibrate PM4 viewport/scissor votes against real BC command buffers and add
-   verified PS4 depth-target filtering.
+5. Calibrate viewport/scissor and depth-target matching against real BC
+   command buffers, including games with unusual render passes.
 
 No `RENDER` value should be treated as hardware-validated until those checks pass.

@@ -81,6 +81,11 @@ inline constexpr uint32_t kRegScreenScissorTl = 0x0C; /* PA_SC_SCREEN_SCISSOR_TL
 inline constexpr uint32_t kRegScreenScissorBr = 0x0D; /* PA_SC_SCREEN_SCISSOR_BR */
 inline constexpr uint32_t kRegVportXScale = 0x10F;    /* PA_CL_VPORT_XSCALE */
 inline constexpr uint32_t kRegVportYScale = 0x111;    /* PA_CL_VPORT_YSCALE */
+inline constexpr uint32_t kRegDbZInfo = 0x10;           /* DB_Z_INFO */
+inline constexpr uint32_t kRegDbDepthSize = 0x16;       /* DB_DEPTH_SIZE */
+inline constexpr uint32_t kDbTileSurfaceEnable = 1u << 29;
+inline constexpr uint32_t kDbDepthTileMaxMask = 0x7FFu;
+inline constexpr uint32_t kDbDepthHeightTileMaxShift = 11;
 
 /* ---- scan results ------------------------------------------------------- */
 
@@ -89,6 +94,14 @@ struct VoteEntry {
   uint16_t h = 0;
   uint32_t count = 0;
   uint8_t src = 0; /* 1 = screen scissor, 2 = viewport scale */
+  uint16_t depth_w = 0;
+  uint16_t depth_h = 0;
+};
+
+struct DepthVote {
+  uint16_t padded_w = 0;
+  uint16_t padded_h = 0;
+  uint32_t count = 0;
 };
 
 struct ScanConfig {
@@ -111,6 +124,7 @@ struct ScanResult {
   uint32_t ib_chains = 0;    /* INDIRECT_BUFFER with the CHAIN bit */
   uint32_t op_hist[256] = {}; /* type-3 opcode counts (calibration log) */
   std::vector<VoteEntry> votes; /* most voted first after finish() */
+  std::vector<DepthVote> depth_votes; /* active PS4 DB_DEPTH_SIZE extents */
 };
 
 /* INDIRECT_BUFFER control dword: IB_SIZE[19:0] in dwords, CHAIN at bit 20
@@ -197,28 +211,102 @@ public:
   Scanner(const ScanConfig &cfg, ScanResult &out, Reader read)
       : cfg_(cfg), out_(out), read_(read) {}
 
-  /* dcb_va/size_dwords: the submitted command buffer. */
+  /* Add one submitted DCB. Context registers persist across chained and
+   * indirect buffers, and across DCB roots in the same GNM submit. */
+  void add_root(uint64_t dcb_va, uint32_t size_dwords) {
+    walk(dcb_va, size_dwords, 0, /*root=*/true, registers_);
+  }
+
   void run(uint64_t dcb_va, uint32_t size_dwords) {
-    walk(dcb_va, size_dwords, 0, /*root=*/true);
+    add_root(dcb_va, size_dwords);
     finish();
   }
 
+  void finish() {
+    auto sort_votes = [](auto &votes) {
+      for (size_t a = 1; a < votes.size(); ++a) {
+        auto key = votes[a];
+        size_t b = a;
+        while (b > 0 && votes[b - 1].count < key.count) {
+          votes[b] = votes[b - 1];
+          --b;
+        }
+        votes[b] = key;
+      }
+    };
+    sort_votes(out_.votes);
+    sort_votes(out_.depth_votes);
+  }
+
 private:
-  void record_vote(uint16_t w, uint16_t h, uint8_t src) {
+  struct RegisterState {
+    bool have_vp_x = false;
+    bool have_vp_y = false;
+    uint32_t vp_x_bits = 0;
+    uint32_t vp_y_bits = 0;
+    bool have_scissor = false;
+    uint16_t sc_w = 0;
+    uint16_t sc_h = 0;
+    bool have_db_z_info = false;
+    bool have_db_depth_size = false;
+    uint32_t db_z_info = 0;
+    uint32_t db_depth_size = 0;
+  };
+
+  bool depth_extent(const RegisterState &state, uint16_t *width,
+                    uint16_t *height) const {
+    if (!width || !height || !state.have_db_z_info ||
+        !state.have_db_depth_size ||
+        (state.db_z_info & kDbTileSurfaceEnable) == 0)
+      return false;
+
+    const uint32_t padded_w =
+        ((state.db_depth_size & kDbDepthTileMaxMask) + 1u) * 8u;
+    const uint32_t padded_h =
+        (((state.db_depth_size >> kDbDepthHeightTileMaxShift) &
+          kDbDepthTileMaxMask) + 1u) * 8u;
+    if (padded_w == 0 || padded_h == 0 ||
+        padded_w > 16384u || padded_h > 16384u)
+      return false;
+
+    *width = static_cast<uint16_t>(padded_w);
+    *height = static_cast<uint16_t>(padded_h);
+    return true;
+  }
+
+  void record_vote(uint16_t w, uint16_t h, uint8_t src,
+                   const RegisterState &state) {
     if (w == 0 || h == 0)
       return;
+
+    uint16_t depth_w = 0, depth_h = 0;
+    (void)depth_extent(state, &depth_w, &depth_h);
+
     for (auto &v : out_.votes) {
-      if (v.w == w && v.h == h && v.src == src) {
+      if (v.w == w && v.h == h && v.src == src &&
+          v.depth_w == depth_w && v.depth_h == depth_h) {
         ++v.count;
         return;
       }
     }
     if (out_.votes.size() < cfg_.max_votes)
-      out_.votes.push_back(VoteEntry{w, h, 1u, src});
+      out_.votes.push_back(VoteEntry{w, h, 1u, src, depth_w, depth_h});
   }
 
-  /* Reads up to n dwords at va page by page; returns how many were read before
-   * the first unreadable page (0 if the first page fails). */
+  void record_depth_vote(const RegisterState &state) {
+    uint16_t padded_w = 0, padded_h = 0;
+    if (!depth_extent(state, &padded_w, &padded_h))
+      return;
+    for (auto &v : out_.depth_votes) {
+      if (v.padded_w == padded_w && v.padded_h == padded_h) {
+        ++v.count;
+        return;
+      }
+    }
+    if (out_.depth_votes.size() < cfg_.max_votes)
+      out_.depth_votes.push_back(DepthVote{padded_w, padded_h, 1u});
+  }
+
   uint32_t read_prefix(uint64_t va, uint32_t *out, uint32_t n) {
     const uint64_t page = cfg_.page_bytes ? cfg_.page_bytes : 0x1000u;
     uint32_t got = 0;
@@ -236,8 +324,6 @@ private:
     return got;
   }
 
-  /* Validate that a window of dwords looks like PM4 (a few type-3 headers in a
-   * row with sane counts). Used to accept the root buffer and IB targets. */
   bool looks_like_pm4(const uint32_t *p, uint32_t n) const {
     uint32_t i = 0, seen = 0;
     while (i < n && seen < 8) {
@@ -258,15 +344,10 @@ private:
     return seen >= 2;
   }
 
-  void walk(uint64_t va, uint32_t size_dwords, uint32_t depth, bool root) {
+  void walk(uint64_t va, uint32_t size_dwords, uint32_t depth, bool root,
+            RegisterState &state) {
     if (depth > cfg_.max_ib_depth)
       return;
-
-    /* Register state carries across CHAIN links (same logical buffer). */
-    bool have_vp_x = false, have_vp_y = false;
-    uint32_t vp_x_bits = 0, vp_y_bits = 0;
-    bool have_scissor = false;
-    uint16_t sc_w = 0, sc_h = 0;
 
     std::vector<uint32_t> buf;
     while (va != 0 && size_dwords != 0) {
@@ -298,7 +379,7 @@ private:
         const uint32_t hdr = buf[i];
         const uint32_t t = packet_type(hdr);
         if (t != kType3) {
-          ++i; /* type-2 filler, or an unexpected dword: resync by 1 */
+          ++i;
           ++out_.dwords_walked;
           continue;
         }
@@ -306,8 +387,8 @@ private:
         const uint32_t nbody = type3_count(hdr) + 1;
         const uint32_t body = i + 1;
         if (body + nbody > size_dwords)
-          break; /* truncated tail */
-        out_.dwords_walked += nbody + 1; /* whole packet counts toward the cap */
+          break;
+        out_.dwords_walked += nbody + 1;
         ++out_.op_hist[op];
 
         if (op == kOpSetContextReg && nbody >= 2) {
@@ -316,17 +397,23 @@ private:
             const uint32_t reg = base + (k - 1);
             const uint32_t val = buf[body + k];
             if (reg == kRegVportXScale) {
-              vp_x_bits = val;
-              have_vp_x = true;
+              state.vp_x_bits = val;
+              state.have_vp_x = true;
             } else if (reg == kRegVportYScale) {
-              vp_y_bits = val;
-              have_vp_y = true;
+              state.vp_y_bits = val;
+              state.have_vp_y = true;
             } else if (reg == kRegScreenScissorBr) {
               const int32_t brx = static_cast<int32_t>(val & 0xFFFFu);
               const int32_t bry = static_cast<int32_t>((val >> 16) & 0xFFFFu);
-              sc_w = detail::clamp_u16(brx);
-              sc_h = detail::clamp_u16(bry);
-              have_scissor = (sc_w > 0 && sc_h > 0);
+              state.sc_w = detail::clamp_u16(brx);
+              state.sc_h = detail::clamp_u16(bry);
+              state.have_scissor = (state.sc_w > 0 && state.sc_h > 0);
+            } else if (reg == kRegDbZInfo) {
+              state.db_z_info = val;
+              state.have_db_z_info = true;
+            } else if (reg == kRegDbDepthSize) {
+              state.db_depth_size = val;
+              state.have_db_depth_size = true;
             }
           }
           ++out_.reg_writes;
@@ -336,53 +423,40 @@ private:
           const uint64_t ib_hi = buf[body + 1] & 0xFFFFu;
           const uint64_t ib_va = (ib_hi << 32) | ib_lo;
           const uint32_t ctrl = buf[body + 2];
-          const uint32_t ib_size = ctrl & kIbSizeMask; /* dwords */
+          const uint32_t ib_size = ctrl & kIbSizeMask;
           if ((ctrl & kIbChainBit) != 0) {
-            /* CHAIN ends this buffer: continue there at the same depth. */
             ++out_.ib_chains;
             chain_va = ib_va;
             chain_size = ib_size;
             break;
           }
           ++out_.ib_follows;
-          walk(ib_va, ib_size, depth + 1, /*root=*/false);
+          walk(ib_va, ib_size, depth + 1, /*root=*/false, state);
         } else if (is_draw_opcode(op)) {
           ++out_.draws;
-          if (have_scissor)
-            record_vote(sc_w, sc_h, /*src=*/1);
-          if (have_vp_x && have_vp_y) {
-            const uint16_t w = detail::scale_to_extent(vp_x_bits);
-            const uint16_t h = detail::scale_to_extent(vp_y_bits);
-            record_vote(w, h, /*src=*/2);
+          if (state.have_scissor)
+            record_vote(state.sc_w, state.sc_h, /*src=*/1, state);
+          if (state.have_vp_x && state.have_vp_y) {
+            const uint16_t w = detail::scale_to_extent(state.vp_x_bits);
+            const uint16_t h = detail::scale_to_extent(state.vp_y_bits);
+            record_vote(w, h, /*src=*/2, state);
           }
+          record_depth_vote(state);
         }
 
         i = body + nbody;
       }
       if (chain_va == va)
-        return; /* self-chain: nothing new to read */
+        return;
       va = chain_va;
       size_dwords = chain_size;
-    }
-  }
-
-  void finish() {
-    /* stable sort by descending vote count (small N, insertion sort). */
-    auto &v = out_.votes;
-    for (size_t a = 1; a < v.size(); ++a) {
-      VoteEntry key = v[a];
-      size_t b = a;
-      while (b > 0 && v[b - 1].count < key.count) {
-        v[b] = v[b - 1];
-        --b;
-      }
-      v[b] = key;
     }
   }
 
   const ScanConfig &cfg_;
   ScanResult &out_;
   Reader read_;
+  RegisterState registers_{};
 };
 
 template <typename Reader>
@@ -398,7 +472,7 @@ inline void scan(uint64_t dcb_va, uint32_t size_dwords, const ScanConfig &cfg,
  * voted of any kind. Returns false if nothing plausible was seen. */
 inline bool pick_mode(const ScanResult &res, uint32_t out_w, uint32_t out_h,
                       uint16_t *w, uint16_t *h) {
-  if (res.votes.empty())
+  if (!w || !h || res.votes.empty())
     return false;
   const double out_aspect =
       (out_w > 0 && out_h > 0) ? static_cast<double>(out_w) / out_h : 0.0;
@@ -424,6 +498,29 @@ inline bool pick_mode(const ScanResult &res, uint32_t out_w, uint32_t out_h,
   *w = res.votes.front().w;
   *h = res.votes.front().h;
   return true;
+}
+
+/* Select a render vote only when its own draw had an active depth
+ * surface with matching padded dimensions. The depth extent is stored in
+ * 8-pixel tiles, so it may exceed the unpadded scene extent by 0..7 pixels. */
+inline bool pick_depth_mode(const ScanResult &res, uint16_t *w, uint16_t *h) {
+  if (!w || !h || res.votes.empty() || res.depth_votes.empty())
+    return false;
+
+  for (uint8_t src : {uint8_t{1}, uint8_t{2}}) {
+    for (const auto &vote : res.votes) {
+      if (vote.src != src || vote.depth_w < vote.w ||
+          vote.depth_h < vote.h)
+        continue;
+      if (vote.depth_w - vote.w <= 7u &&
+          vote.depth_h - vote.h <= 7u) {
+        *w = vote.w;
+        *h = vote.h;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 } // namespace prefbar::pm4

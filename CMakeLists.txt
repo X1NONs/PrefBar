@@ -230,6 +230,12 @@ else()
                 COMMAND prefbar_bc_trampoline_tests)
         endif()
 
+        add_executable(prefbar_pm4_scan_tests
+            scripts/tests/test_pm4_scan.cpp)
+        target_include_directories(prefbar_pm4_scan_tests PRIVATE include)
+        target_compile_options(prefbar_pm4_scan_tests PRIVATE -Wall -Wextra -UNDEBUG)
+        add_test(NAME prefbar_pm4_scan_tests COMMAND prefbar_pm4_scan_tests)
+
         add_executable(prefbar_crash_strike_tests
             scripts/tests/test_crash_strikes.cpp)
         target_include_directories(prefbar_crash_strike_tests PRIVATE include)

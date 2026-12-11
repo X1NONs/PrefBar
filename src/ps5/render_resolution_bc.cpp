@@ -545,8 +545,19 @@ bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
             static_cast<unsigned>(cap.dcb_sizes[0]));
     }
 
-    uint16_t best_w = 0, best_h = 0;
-    uint32_t best_draws = 0;
+    pm4::ScanConfig cfg{};
+    cfg.max_dwords = kMaxDcbBytes * kMaxDcbs / 4u;
+    cfg.max_ib_depth = 2;
+    pm4::ScanResult result{};
+    auto reader = [&](uint64_t va, uint32_t* dst, uint32_t dwords) {
+        const uint64_t n = static_cast<uint64_t>(dwords) * 4;
+        if (n > kMaxDcbBytes)
+            return false;
+        return prefbar::dmap::read(ctx, va, dst, static_cast<size_t>(n));
+    };
+    pm4::Scanner<decltype(reader)> scanner(cfg, result, reader);
+    bool added_root = false;
+
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t dcb_address = cap.dcb_addrs[i];
         const uint32_t dcb_size = cap.dcb_sizes[i];
@@ -556,7 +567,8 @@ bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
         uint64_t physical = 0;
         uint64_t physical_limit = 0;
         if (!prefbar::dmap::translate(ctx, dcb_address, &physical,
-                                     &physical_limit)) {
+                                     &physical_limit) ||
+            physical_limit <= physical) {
             prefbar_debug_event(4, "render.bc.dcb.unmapped",
                                 "submitted DCB 0x%llx is not mapped in the BC process",
                                 static_cast<unsigned long long>(dcb_address));
@@ -565,31 +577,16 @@ bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
 
         const uint32_t bytes =
             dcb_size > kMaxDcbBytes ? kMaxDcbBytes : dcb_size;
-        pm4::ScanConfig cfg{};
-        cfg.max_dwords = bytes / 4;
-        cfg.max_ib_depth = 2;
-        pm4::ScanResult result{};
-        auto reader = [&](uint64_t va, uint32_t* dst, uint32_t dwords) {
-            const uint64_t n = static_cast<uint64_t>(dwords) * 4;
-            if (n > kMaxDcbBytes)
-                return false;
-            return prefbar::dmap::read(ctx, va, dst, static_cast<size_t>(n));
-        };
-        pm4::scan(dcb_address, bytes / 4, cfg, result, reader);
-        if (!result.valid_pm4 || result.draws < best_draws)
-            continue;
-
-        uint16_t width = 0, height = 0;
-        /* Do not filter PS4 BC candidates using VideoOut framebuffer values:
-         * OUTPUT is a distinct metric and the current reader is not a verified
-         * active HDMI mode source. */
-        if (pm4::pick_mode(result, 0, 0, &width, &height)) {
-            best_w = width;
-            best_h = height;
-            best_draws = result.draws;
-        }
+        scanner.add_root(dcb_address, bytes / 4);
+        added_root = true;
     }
-    if (!best_w || !best_h)
+    if (!added_root)
+        return false;
+
+    scanner.finish();
+    uint16_t best_w = 0, best_h = 0;
+    if (!result.valid_pm4 || result.draws == 0 ||
+        !pm4::pick_depth_mode(result, &best_w, &best_h))
         return false;
 
     const uint64_t now = monotonic_ns();

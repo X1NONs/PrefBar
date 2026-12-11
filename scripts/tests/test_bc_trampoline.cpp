@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/mman.h>
+#include <utility>
 
 namespace bc = prefbar::bc_trampoline;
 
@@ -28,6 +29,21 @@ void check(bool condition, const char* message) {
 struct Executable {
     uint8_t* memory = nullptr;
     size_t size = 0;
+    Executable() = default;
+    Executable(const Executable&) = delete;
+    Executable& operator=(const Executable&) = delete;
+    Executable(Executable&& other) noexcept
+        : memory(std::exchange(other.memory, nullptr)),
+          size(std::exchange(other.size, 0)) {}
+    Executable& operator=(Executable&& other) noexcept {
+        if (this != &other) {
+            if (memory)
+                munmap(memory, size);
+            memory = std::exchange(other.memory, nullptr);
+            size = std::exchange(other.size, 0);
+        }
+        return *this;
+    }
     ~Executable() {
         if (memory)
             munmap(memory, size);
