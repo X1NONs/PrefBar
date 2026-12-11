@@ -288,3 +288,41 @@ Two separate tracks:
    parsing with on-disk section parsing or a mapped-exec-page cave scan. Once a hook
    installs and a submit is captured, the remaining work is GPU-address translation
    and depth-register tuning.
+
+
+## 12. Implementation update — source changes, hardware status unverified
+
+The current `game-render` implementation now has the following source-level changes:
+
+- A bounded RTLD metadata reader obtains the first process-image module and the
+  GNM module's runtime section records using the same metadata layout documented
+  in OnionHEN Mod's `rtld_inspector.cpp`.
+- Trampoline space is selected only from mapped, permission-checked, zero/INT3
+  section padding in the final 64 KiB of a text section. Capture storage is
+  selected separately from zero-filled, writable data-section padding. The
+  arbitrary whole-module ELF/cave scan has been removed.
+- The backend attempts one GNM entry point at a time, preferring the two flip
+  variants. Prologues containing relative branches or RIP-relative operands are
+  rejected because the current trampoline does not relocate those instructions.
+- The entry trampoline snapshots up to eight DCB addresses and sizes before the
+  submit function can return and reuse its argument arrays. A non-blocking slot
+  lock and generation check prevent torn snapshots and competing writers from
+  overwriting the active capture.
+- The BC PM4 candidate picker no longer filters against the unverified
+  `GetResolutionStatus` framebuffer values. Unmapped submitted DCB addresses
+  are reported explicitly.
+- A host test executes the generated x86-64 trampoline for all four register
+  layouts, including count clamping, null arrays, and a busy capture slot.
+
+**This is not yet a claim of working PS4 BC RENDER.** The following still require
+verification on the target console:
+
+1. Build with the exact PS5 Payload SDK and the target firmware.
+2. Confirm the RTLD metadata offsets and section kinds on the target firmware.
+3. Confirm the selected GNM export's ABI and that the prologue is suitable.
+4. Confirm that submitted GPU DCB addresses are also readable as BC-process VAs.
+   If they are not, the Orbis GPU-to-CPU mapping is still required.
+5. Calibrate PM4 viewport/scissor votes against real BC command buffers and add
+   verified PS4 depth-target filtering.
+
+No `RENDER` value should be treated as hardware-validated until those checks pass.

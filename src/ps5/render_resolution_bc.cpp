@@ -9,18 +9,19 @@
  * The hook only records the submit arguments into a data slot and executes the
  * original prologue; it never modifies command buffers or returns early.
  */
+#include "prefbar/bc_rtld.hpp"
+#include "prefbar/bc_trampoline.hpp"
 #include "prefbar/pm4_scan.hpp"
 #include "prefbar/proc_dmap.hpp"
-#include "prefbar/video_out.hpp"
 
 #include <ps5/kernel.h>
 
 #include <cstdarg>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <elf.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -37,33 +38,32 @@ namespace pm4 = prefbar::pm4;
 
 constexpr uint64_t kSecond = 1000000000ULL;
 constexpr uint64_t kHoldNs = 3ULL * kSecond;
-constexpr int kMaxDcbs = 8;
+constexpr uint32_t kMaxDcbs = prefbar::bc_trampoline::kMaxDcbs;
 constexpr uint32_t kMaxDcbBytes = 512u * 1024u;
 constexpr uint64_t kHookMin = 14;
-constexpr size_t kCaptureSlotBytes = 64;
-
-struct CaptureSlot {
-    volatile uint32_t gen;
-    uint32_t kind;
-    uint64_t rdi;
-    uint64_t rsi;
-    uint64_t rdx;
-    uint64_t rcx;
-    uint64_t r8;
-    uint64_t r9;
-};
-static_assert(sizeof(CaptureSlot) <= kCaptureSlotBytes, "capture slot too large");
+using CaptureSlot = prefbar::bc_trampoline::CaptureSlot;
+constexpr size_t kCaptureSlotBytes = sizeof(CaptureSlot);
+constexpr size_t kTextReserveBytes = 0x300;
 
 struct HookTarget {
     const char* nid;
-    uint32_t kind; /* 0/1: rdi=count,rsi=dcbs,rdx=sizes; 2/3: rsi=count,rdx=dcbs,rcx=sizes */
+    uint32_t kind;
+    const char* resolve_key;
+    const char* installed_key;
+    const char* failed_key;
 };
 
+/* Prefer the flip variants, matching OnionHEN's known BC hook order. Only
+ * one entry point is installed; multiple independent writers are unnecessary. */
 constexpr HookTarget kTargets[] = {
-    {"xbxNatawohc", 0}, /* sceGnmSubmitAndFlipCommandBuffers */
-    {"zwY0YV91TTI", 1}, /* sceGnmSubmitCommandBuffers */
-    {"Ga6r7H6Y0RI", 2}, /* sceGnmSubmitAndFlipCommandBuffersForWorkload */
-    {"jRcI8VcgTz4", 3}, /* sceGnmSubmitCommandBuffersForWorkload */
+    {"Ga6r7H6Y0RI", 2, "render.bc.resolve.flip_workload",
+     "render.bc.hook.flip_workload", "render.bc.hook_fail.flip_workload"},
+    {"xbxNatawohc", 0, "render.bc.resolve.flip",
+     "render.bc.hook.flip", "render.bc.hook_fail.flip"},
+    {"jRcI8VcgTz4", 3, "render.bc.resolve.submit_workload",
+     "render.bc.hook.submit_workload", "render.bc.hook_fail.submit_workload"},
+    {"zwY0YV91TTI", 1, "render.bc.resolve.submit",
+     "render.bc.hook.submit", "render.bc.hook_fail.submit"},
 };
 
 struct Hook {
@@ -72,6 +72,7 @@ struct Hook {
     uint64_t slot = 0;
     uint32_t kind = 0;
     uint32_t hook_len = 0;
+    uint32_t last_gen = 0;
     bool installed = false;
 };
 
@@ -84,8 +85,10 @@ struct State {
     bool capture_seen = false;
     uint64_t text_next = 0;
     uint64_t text_end = 0;
+    uint64_t data_next = 0;
+    uint64_t data_end = 0;
+    uint64_t next_attempt_ns = 0;
     Hook hooks[4];
-    uint64_t last_gen = 0;
     bool have_pick = false;
     uint16_t pick_w = 0;
     uint16_t pick_h = 0;
@@ -119,219 +122,285 @@ void log_once(uint64_t* last_ns, int level, const char* key, const char* fmt,
     prefbar_debug_event(level, key, "%s", msg);
 }
 
-bool usable_tail(uint64_t end, uint64_t* a, uint64_t* b) {
-    const uint64_t page_end = (end + 0xFFFULL) & ~0xFFFULL;
-    *a = (end + 15ULL) & ~15ULL;
-    *b = page_end - 16ULL;
-    return *b >= *a + 0x300ULL;
+struct Region {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+};
+
+const prefbar::bc_rtld::Section* find_section(
+    const prefbar::bc_rtld::Module& module, uint32_t kind_a,
+    uint32_t kind_b = 0) {
+    for (size_t i = 0; i < module.section_count; ++i) {
+        const auto& section = module.sections[i];
+        if (section.kind == kind_a || (kind_b != 0 && section.kind == kind_b))
+            return &section;
+    }
+    return nullptr;
 }
 
-bool find_cave(prefbar::dmap::Context& ctx, uint64_t start, uint64_t end,
-               uint64_t* cave) {
-    constexpr uint64_t kWindow = 0x100000ULL;
-    const uint64_t scan_start = end > start + kWindow ? end - kWindow : start;
-    uint8_t page[0x1000];
-    uint64_t p = end & ~0xFFFULL;
-    while (p >= scan_start) {
-        if (prefbar::dmap::read(ctx, p, page, sizeof(page))) {
-            for (int off = 0xD00; off >= 0; off -= 0x10) {
-                bool zeros = true;
-                for (int k = 0; k < 0x100; ++k) {
-                    if (page[off + k] != 0 && page[off + k] != 0xCC) {
-                        zeros = false;
+bool is_unused_fill(const uint8_t* bytes, size_t length, bool executable) {
+    for (size_t i = 0; i < length; ++i) {
+        if (bytes[i] != 0 && (!executable || bytes[i] != 0xCC))
+            return false;
+    }
+    return true;
+}
+
+/* Search only the final 64 KiB of a runtime section, page by page. A candidate
+ * must be mapped, have the expected permissions, and contain only section
+ * padding (zero bytes, or INT3 padding for executable text). No arbitrary
+ * address-space or whole-module cave scan is used. */
+bool find_free_region(prefbar::dmap::Context& ctx,
+                      const prefbar::bc_rtld::Section& section,
+                      size_t need, bool executable, Region* out) {
+    if (!out || section.start == 0 || section.length < need ||
+        section.length > UINT64_MAX - section.start || need == 0 ||
+        need >= 0x1000)
+        return false;
+
+    const uint64_t section_end = section.start + section.length;
+    const uint64_t scan_bytes =
+        section.length < 0x10000ULL ? section.length : 0x10000ULL;
+    const uint64_t scan_start = section_end - scan_bytes;
+    uint64_t page = (section_end - 1ULL) & ~0xFFFULL;
+
+    for (;;) {
+        const uint64_t page_end =
+            page > UINT64_MAX - 0x1000ULL ? UINT64_MAX : page + 0x1000ULL;
+        const uint64_t low = std::max(page, std::max(section.start, scan_start));
+        const uint64_t high = std::min(page_end, section_end);
+        if (high > low && high - low >= need) {
+            uint8_t contents[0x1000]{};
+            const size_t readable = static_cast<size_t>(high - low);
+            if (prefbar::dmap::read(ctx, low, contents, readable)) {
+                uint64_t candidate = (high - need) & ~0xFULL;
+                for (;;) {
+                    if (candidate < low)
                         break;
+                    const size_t offset = static_cast<size_t>(candidate - low);
+                    if (is_unused_fill(contents + offset, need, executable)) {
+                        const int prot = kernel_get_vmem_protection(
+                            ctx.pid, static_cast<intptr_t>(candidate), need);
+                        const bool permissions_ok =
+                            prot >= 0 && (prot & PROT_READ) != 0 &&
+                            (executable ? (prot & PROT_EXEC) != 0
+                                        : (prot & PROT_WRITE) != 0);
+                        if (permissions_ok) {
+                            out->begin = candidate;
+                            out->end = candidate + need;
+                            return true;
+                        }
                     }
-                }
-                if (zeros) {
-                    *cave = p + static_cast<uint64_t>(off);
-                    return true;
+                    if (candidate < low + 16ULL)
+                        break;
+                    candidate -= 16ULL;
                 }
             }
         }
-        if (p == 0)
+
+        if (page < 0x1000ULL || page - 0x1000ULL < scan_start)
             break;
-        p -= 0x1000;
+        page -= 0x1000ULL;
     }
     return false;
 }
 
-bool align_segments(prefbar::dmap::Context& ctx, uint64_t base, uint64_t* text_a,
-                    uint64_t* text_b) {
-    Elf64_Ehdr eh{};
-    if (!prefbar::dmap::read(ctx, base, &eh, sizeof(eh)) ||
-        std::memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0) {
-        /* Some modules map the first PT_LOAD at base without the header. */
-        bool found = false;
-        for (uint64_t off = 0; off < 0x4000 && !found; off += 0x1000) {
-            if (prefbar::dmap::read(ctx, base + off, &eh, sizeof(eh)) &&
-                std::memcmp(eh.e_ident, ELFMAG, SELFMAG) == 0) {
-                base += off;
-                found = true;
-            }
-        }
-        if (!found)
-            return false;
-    }
-    if (eh.e_phnum == 0 || eh.e_phentsize != sizeof(Elf64_Phdr))
+bool setup_allocator_for_module(prefbar::dmap::Context& ctx,
+                                const prefbar::bc_rtld::Module& module) {
+    const auto* text = find_section(module, prefbar::bc_rtld::kSectionText,
+                                   prefbar::bc_rtld::kSectionXoText);
+    const auto* data = find_section(module, prefbar::bc_rtld::kSectionData);
+    if (!text || !data)
         return false;
 
-    uint64_t exec_start = 0, exec_end = 0, write_end = 0;
-    for (int i = 0; i < eh.e_phnum; ++i) {
-        Elf64_Phdr ph{};
-        if (!prefbar::dmap::read(ctx, base + eh.e_phoff +
-                                          static_cast<uint64_t>(i) * sizeof(ph),
-                                 &ph, sizeof(ph)))
-            return false;
-        if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
-            continue;
-        const uint64_t start = base + ph.p_vaddr;
-        const uint64_t end = start + ph.p_memsz;
-        if (ph.p_flags & PF_X) {
-            if (!exec_start || start < exec_start)
-                exec_start = start;
-            if (end > exec_end)
-                exec_end = end;
-        }
-        if ((ph.p_flags & PF_W) && end > write_end)
-            write_end = end;
-    }
-    if (!exec_end)
+    Region text_region{};
+    Region data_region{};
+    if (!find_free_region(ctx, *text, kTextReserveBytes, true, &text_region) ||
+        !find_free_region(ctx, *data, kCaptureSlotBytes, false, &data_region))
         return false;
 
-    uint64_t a = 0, b = 0;
-    if (usable_tail(exec_end, &a, &b)) {
-        prefbar_debug_event(3, "render.bc.alloc",
-                            "using text tail 0x%llx-0x%llx",
-                            static_cast<unsigned long long>(a),
-                            static_cast<unsigned long long>(b));
-        *text_a = a;
-        *text_b = b;
+    if (text_region.begin < data_region.end &&
+        data_region.begin < text_region.end)
+        return false;
+
+    g_state.text_next = text_region.end;
+    g_state.text_end = text_region.begin;
+    g_state.data_next = data_region.end;
+    g_state.data_end = data_region.begin;
+    g_state.alloc_ready = true;
+    return true;
+}
+
+bool setup_allocators(prefbar::dmap::Context& ctx,
+                      const prefbar::bc_rtld::Module& process_image,
+                      const prefbar::bc_rtld::Module& gnm_module) {
+    if (setup_allocator_for_module(ctx, process_image)) {
+        prefbar_debug_event(3, "render.bc.alloc.process_image",
+                            "using runtime image text/data tails");
         return true;
     }
-    if (usable_tail(write_end, &a, &b)) {
-        prefbar_debug_event(3, "render.bc.alloc",
-                            "using data tail 0x%llx-0x%llx",
-                            static_cast<unsigned long long>(a),
-                            static_cast<unsigned long long>(b));
-        *text_a = a;
-        *text_b = b;
+    if (setup_allocator_for_module(ctx, gnm_module)) {
+        prefbar_debug_event(3, "render.bc.alloc.gnm",
+                            "using GNM runtime text/data tails");
         return true;
     }
-    uint64_t cave = 0;
-    if (find_cave(ctx, exec_start, exec_end, &cave)) {
-        prefbar_debug_event(3, "render.bc.alloc",
-                            "using code cave 0x%llx",
-                            static_cast<unsigned long long>(cave));
-        *text_a = cave;
-        *text_b = cave + 0x300ULL;
-        return true;
-    }
-    prefbar_debug_event(
-        2, "render.bc.alloc",
-        "no tail/cave exec=0x%llx-0x%llx data_end=0x%llx",
-        static_cast<unsigned long long>(exec_start),
-        static_cast<unsigned long long>(exec_end),
-        static_cast<unsigned long long>(write_end));
+    prefbar_debug_event(2, "render.bc.alloc.none",
+                        "no mapped zero-fill text and writable data section tails");
     return false;
 }
 
 uint64_t alloc_text(size_t bytes) {
     if (!g_state.alloc_ready)
         return 0;
-    const uint64_t aligned = (static_cast<uint64_t>(bytes) + 15) & ~15ULL;
-    if (g_state.text_next < g_state.text_end)
-        return 0;
-    if (aligned > g_state.text_next - g_state.text_end)
+    const uint64_t aligned = (static_cast<uint64_t>(bytes) + 15ULL) & ~15ULL;
+    if (g_state.text_next < g_state.text_end ||
+        aligned > g_state.text_next - g_state.text_end)
         return 0;
     g_state.text_next -= aligned;
     return g_state.text_next;
 }
 
-void put8(std::vector<uint8_t>& out, uint8_t v) { out.push_back(v); }
-void put32(std::vector<uint8_t>& out, uint32_t v) {
-    for (int i = 0; i < 4; ++i)
-        out.push_back(static_cast<uint8_t>(v >> (8 * i)));
-}
-void put64(std::vector<uint8_t>& out, uint64_t v) {
-    for (int i = 0; i < 8; ++i)
-        out.push_back(static_cast<uint8_t>(v >> (8 * i)));
-}
-
-std::vector<uint8_t> build_trampoline(const uint8_t* prologue,
-                                      uint32_t hook_len, uint64_t slot,
-                                      uint64_t back, uint32_t kind) {
-    std::vector<uint8_t> code;
-    code.reserve(128 + hook_len);
-    put8(code, 0x9C);                    /* pushfq */
-    put8(code, 0x50);                    /* push rax */
-    put8(code, 0x41); put8(code, 0x53);  /* push r11 */
-    put8(code, 0x49); put8(code, 0xBB);  /* movabs r11, slot */
-    put64(code, slot);
-    put8(code, 0x41); put8(code, 0xFF); put8(code, 0x43); put8(code, 0x00);
-    put8(code, 0x49); put8(code, 0x89); put8(code, 0x7B); put8(code, 0x08);
-    put8(code, 0x49); put8(code, 0x89); put8(code, 0x73); put8(code, 0x10);
-    put8(code, 0x49); put8(code, 0x89); put8(code, 0x53); put8(code, 0x18);
-    put8(code, 0x49); put8(code, 0x89); put8(code, 0x4B); put8(code, 0x20);
-    put8(code, 0x4D); put8(code, 0x89); put8(code, 0x43); put8(code, 0x28);
-    put8(code, 0x4D); put8(code, 0x89); put8(code, 0x4B); put8(code, 0x30);
-    put8(code, 0x41); put8(code, 0xC7); put8(code, 0x43); put8(code, 0x04);
-    put32(code, kind);
-    put8(code, 0x41); put8(code, 0xFF); put8(code, 0x43); put8(code, 0x00);
-    put8(code, 0x41); put8(code, 0x5B);  /* pop r11 */
-    put8(code, 0x58);                    /* pop rax */
-    put8(code, 0x9D);                    /* popfq */
-    for (uint32_t i = 0; i < hook_len; ++i)
-        put8(code, prologue[i]);
-    put8(code, 0xFF); put8(code, 0x25);  /* jmp qword ptr [rip+0] */
-    put32(code, 0);
-    put64(code, back);
-    return code;
+uint64_t alloc_data(size_t bytes) {
+    if (!g_state.alloc_ready)
+        return 0;
+    const uint64_t aligned = (static_cast<uint64_t>(bytes) + 15ULL) & ~15ULL;
+    if (g_state.data_next < g_state.data_end ||
+        aligned > g_state.data_next - g_state.data_end)
+        return 0;
+    g_state.data_next -= aligned;
+    return g_state.data_next;
 }
 
 bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
                   Hook* hook) {
-    uint8_t prologue[32] = {};
+    if (!hook || fn == 0 || (fn & 0xFFFULL) > 0xFF2ULL)
+        return false; // the 14-byte entry patch must stay inside one page
+
+    uint8_t prologue[32]{};
     if (!prefbar::dmap::read(ctx, fn, prologue, sizeof(prologue)))
         return false;
 
     uint32_t hook_len = 0;
     while (hook_len < kHookMin) {
-        hde64s hs{};
-        const uint32_t n = hde64_disasm(prologue + hook_len, &hs);
-        if (n == 0 || (hs.flags & F_ERROR) || hook_len + n > sizeof(prologue))
+        hde64s decoded{};
+        const uint32_t length = hde64_disasm(prologue + hook_len, &decoded);
+        if (length == 0 || (decoded.flags & F_ERROR) ||
+            hook_len + length > sizeof(prologue))
             return false;
-        hook_len += n;
+
+        /* We replay these instructions at a different address. Reject relative
+         * branches and RIP-relative memory operands until a relocator exists. */
+        const bool rip_relative =
+            (decoded.flags & F_MODRM) && decoded.modrm_mod == 0 &&
+            decoded.modrm_rm == 5 && !decoded.p_67;
+        if ((decoded.flags & F_RELATIVE) || rip_relative) {
+            prefbar_debug_event(2, "render.bc.prologue.unsupported",
+                                "entry prologue needs relocation; refusing hook");
+            return false;
+        }
+        hook_len += length;
     }
 
-    const uint64_t tramp = alloc_text(80 + hook_len);
-    const uint64_t slot = alloc_text(kCaptureSlotBytes);
-    if (!tramp || !slot)
+    const uint64_t old_text_next = g_state.text_next;
+    const uint64_t old_data_next = g_state.data_next;
+    auto allocation_failed = [&]() {
+        g_state.text_next = old_text_next;
+        g_state.data_next = old_data_next;
         return false;
+    };
+
+    const uint64_t tramp = alloc_text(192 + hook_len);
+    const uint64_t slot = alloc_data(sizeof(CaptureSlot));
+    if (!tramp || !slot)
+        return allocation_failed();
 
     const uint64_t tramp_page = tramp & ~0xFFFULL;
     const uint64_t fn_page = fn & ~0xFFFULL;
+    const uint64_t slot_page = slot & ~0xFFFULL;
+    if (slot_page == tramp_page || slot_page == fn_page)
+        return allocation_failed();
+
+    const int tramp_prot = kernel_get_vmem_protection(
+        ctx.pid, static_cast<intptr_t>(tramp_page), 0x1000);
+    const int fn_prot = kernel_get_vmem_protection(
+        ctx.pid, static_cast<intptr_t>(fn_page), 0x1000);
+    const int slot_prot = kernel_get_vmem_protection(
+        ctx.pid, static_cast<intptr_t>(slot_page), 0x1000);
+    if (tramp_prot < 0 || fn_prot < 0 || slot_prot < 0 ||
+        (tramp_prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC) ||
+        (fn_prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC) ||
+        (slot_prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE))
+        return allocation_failed();
+    if (tramp_page == fn_page && tramp_prot != fn_prot)
+        return allocation_failed();
+
+    const std::vector<uint8_t> code = prefbar::bc_trampoline::build(
+        prologue, hook_len, slot, fn + hook_len, kind);
+    if (code.size() > 192 + hook_len)
+        return allocation_failed();
+
+    const int rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+    bool tramp_writable = false;
+    bool fn_writable = false;
     if (kernel_mprotect(ctx.pid, static_cast<intptr_t>(tramp_page), 0x1000,
-                        PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
-        return false;
+                        rwx) != 0)
+        return allocation_failed();
+    tramp_writable = true;
 
-    const std::vector<uint8_t> code =
-        build_trampoline(prologue, hook_len, slot, fn + hook_len, kind);
-    const uint64_t zero = 0;
-    if (!prefbar::dmap::write(ctx, slot, &zero, sizeof(zero)) ||
-        !prefbar::dmap::write(ctx, tramp, code.data(), code.size()))
-        return false;
+    if (fn_page != tramp_page) {
+        if (kernel_mprotect(ctx.pid, static_cast<intptr_t>(fn_page), 0x1000,
+                            rwx) != 0) {
+            (void)kernel_mprotect(ctx.pid, static_cast<intptr_t>(tramp_page),
+                                  0x1000, tramp_prot);
+            return allocation_failed();
+        }
+    }
+    fn_writable = true;
 
-    if (kernel_mprotect(ctx.pid, static_cast<intptr_t>(fn_page), 0x1000,
-                        PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
-        return false;
+    const CaptureSlot empty_slot{};
+    bool written = prefbar::dmap::write(ctx, slot, &empty_slot,
+                                        sizeof(empty_slot)) &&
+                   prefbar::dmap::write(ctx, tramp, code.data(), code.size());
+    if (written) {
+        CaptureSlot verify_slot{};
+        std::vector<uint8_t> verify_code(code.size());
+        written = prefbar::dmap::read(ctx, slot, &verify_slot,
+                                      sizeof(verify_slot)) &&
+                  std::memcmp(&verify_slot, &empty_slot, sizeof(empty_slot)) == 0 &&
+                  prefbar::dmap::read(ctx, tramp, verify_code.data(),
+                                      verify_code.size()) &&
+                  std::memcmp(verify_code.data(), code.data(), code.size()) == 0;
+    }
+
     uint8_t patch[14] = {0xFF, 0x25, 0, 0, 0, 0};
     std::memcpy(patch + 6, &tramp, sizeof(tramp));
-    const bool patched = prefbar::dmap::write(ctx, fn, patch, sizeof(patch));
-    if (fn_page != tramp_page)
-        (void)kernel_mprotect(ctx.pid, static_cast<intptr_t>(fn_page), 0x1000,
-                              PROT_READ | PROT_EXEC);
-    if (!patched)
-        return false;
+    bool patch_attempted = false;
+    if (written) {
+        patch_attempted = true;
+        written = prefbar::dmap::write(ctx, fn, patch, sizeof(patch));
+    }
+    if (written) {
+        uint8_t verify_patch[sizeof(patch)]{};
+        written = prefbar::dmap::read(ctx, fn, verify_patch,
+                                      sizeof(verify_patch)) &&
+                  std::memcmp(verify_patch, patch, sizeof(patch)) == 0;
+    }
+    if (!written && patch_attempted)
+        (void)prefbar::dmap::write(ctx, fn, prologue, sizeof(patch));
+
+    if (fn_writable && fn_page != tramp_page &&
+        kernel_mprotect(ctx.pid, static_cast<intptr_t>(fn_page), 0x1000,
+                        fn_prot) != 0)
+        prefbar_debug_event(2, "render.bc.protect.fn_restore",
+                            "failed to restore GNM entry page protection");
+    if (tramp_writable &&
+        kernel_mprotect(ctx.pid, static_cast<intptr_t>(tramp_page), 0x1000,
+                        tramp_prot) != 0)
+        prefbar_debug_event(2, "render.bc.protect.tramp_restore",
+                            "failed to restore trampoline page protection");
+
+    if (!written)
+        return allocation_failed();
 
     hook->fn = fn;
     hook->tramp = tramp;
@@ -356,131 +425,146 @@ bool setup_hooks(prefbar::dmap::Context& ctx) {
     }
     if (handle == 0) {
         g_state.gnm_present = false;
+        prefbar_debug_event(4, "render.bc.gnm.missing",
+                            "libSceGnmDriver not present in BC process");
         return false;
     }
+
     g_state.gnm_present = true;
-    prefbar_debug_event(3, "render.bc.setup", "GNM handle=%u",
+    prefbar_debug_event(3, "render.bc.gnm.handle", "GNM handle=%u",
                         static_cast<unsigned>(handle));
 
     const intptr_t base = kernel_dynlib_mapbase_addr(ctx.pid, handle);
-    if (base <= 0) {
-        prefbar_debug_event(2, "render.bc.setup", "GNM base unavailable");
-        return false;
-    }
-    prefbar_debug_event(3, "render.bc.setup", "GNM base=0x%llx",
-                        static_cast<unsigned long long>(base));
+    if (base > 0)
+        prefbar_debug_event(4, "render.bc.gnm.base", "GNM map base=0x%llx",
+                            static_cast<unsigned long long>(base));
 
-    uint64_t text_a = 0, text_b = 0;
-    if (!align_segments(ctx, static_cast<uint64_t>(base), &text_a, &text_b)) {
-        prefbar_debug_event(2, "render.bc.alloc",
-                            "GNM module has no usable text tail");
+    prefbar::bc_rtld::Module process_image{};
+    prefbar::bc_rtld::Module gnm_module{};
+    if (!prefbar::bc_rtld::find_modules(ctx.pid, handle, &process_image,
+                                        &gnm_module)) {
+        prefbar_debug_event(2, "render.bc.rtld",
+                            "runtime module metadata unavailable or incomplete");
         return false;
     }
-    g_state.text_next = text_b;
-    g_state.text_end = text_a;
-    g_state.alloc_ready = true;
+    prefbar_debug_event(4, "render.bc.rtld",
+                        "runtime sections: image=%zu GNM=%zu",
+                        process_image.section_count, gnm_module.section_count);
+
+    if (!setup_allocators(ctx, process_image, gnm_module))
+        return false;
 
     int installed = 0;
-    for (size_t i = 0; i < sizeof(kTargets) / sizeof(kTargets[0]); ++i) {
+    for (const HookTarget& target : kTargets) {
         const intptr_t fn =
-            kernel_dynlib_resolve(ctx.pid, handle, kTargets[i].nid);
-        prefbar_debug_event(4, "render.bc.resolve", "%s -> 0x%llx",
-                            kTargets[i].nid,
-                            static_cast<unsigned long long>(fn));
+            kernel_dynlib_resolve(ctx.pid, handle, target.nid);
+        prefbar_debug_event(4, target.resolve_key, "%s -> 0x%llx",
+                            target.nid, static_cast<unsigned long long>(fn));
         if (fn <= 0)
             continue;
-        bool duplicate = false;
-        for (size_t j = 0; j < i; ++j)
-            if (g_state.hooks[j].installed &&
-                g_state.hooks[j].fn == static_cast<uint64_t>(fn))
-                duplicate = true;
-        if (duplicate)
-            continue;
+
         Hook hook{};
-        if (install_hook(ctx, static_cast<uint64_t>(fn), kTargets[i].kind,
-                         &hook)) {
-            g_state.hooks[i] = hook;
-            ++installed;
-            prefbar_debug_event(3, "render.bc.hook",
-                                "GNM hook %s fn=0x%llx tramp=0x%llx slot=0x%llx len=%u",
-                                kTargets[i].nid,
-                                static_cast<unsigned long long>(hook.fn),
-                                static_cast<unsigned long long>(hook.tramp),
-                                static_cast<unsigned long long>(hook.slot),
-                                static_cast<unsigned>(hook.hook_len));
-        } else {
-            prefbar_debug_event(2, "render.bc.hook",
-                                "GNM hook %s failed fn=0x%llx",
-                                kTargets[i].nid,
-                                static_cast<unsigned long long>(fn));
+        if (install_hook(ctx, static_cast<uint64_t>(fn), target.kind, &hook)) {
+            for (Hook& existing : g_state.hooks)
+                existing = Hook{};
+            g_state.hooks[0] = hook;
+            installed = 1;
+            prefbar_debug_event(
+                3, target.installed_key,
+                "GNM hook %s fn=0x%llx tramp=0x%llx slot=0x%llx len=%u",
+                target.nid, static_cast<unsigned long long>(hook.fn),
+                static_cast<unsigned long long>(hook.tramp),
+                static_cast<unsigned long long>(hook.slot),
+                static_cast<unsigned>(hook.hook_len));
+            break;
         }
+        prefbar_debug_event(2, target.failed_key,
+                            "GNM hook %s rejected or installation failed",
+                            target.nid);
     }
+
     if (installed == 0)
-        prefbar_debug_event(2, "render.bc.hook", "no GNM submit hook installed");
+        prefbar_debug_event(2, "render.bc.hook.none",
+                            "no supported GNM submit entry point installed");
     else
-        prefbar_debug_event(3, "render.bc.ready", "%d GNM submit hook(s) active",
-                            installed);
+        prefbar_debug_event(3, "render.bc.ready",
+                            "one GNM submit hook active");
     g_state.installed = installed;
     return installed > 0;
 }
 
-bool read_capture(prefbar::dmap::Context& ctx, CaptureSlot* slot,
+bool read_capture(prefbar::dmap::Context& ctx, CaptureSlot* out,
                   Hook* hook) {
-    if (!hook->installed || !slot)
+    if (!hook || !hook->installed || !out)
         return false;
-    CaptureSlot value{};
-    if (!prefbar::dmap::read(ctx, hook->slot, &value, sizeof(value)))
-        return false;
-    if (value.gen == 0 || (value.gen & 1u) != 0)
-        return false;
-    *slot = value;
-    return true;
+
+    struct CaptureHeader {
+        uint32_t lock;
+        uint32_t generation;
+    };
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        CaptureHeader before{};
+        if (!prefbar::dmap::read(ctx, hook->slot, &before, sizeof(before)))
+            return false;
+        if (before.lock != 0)
+            continue;
+
+        CaptureSlot snapshot{};
+        if (!prefbar::dmap::read(ctx, hook->slot, &snapshot,
+                                 sizeof(snapshot)))
+            return false;
+
+        CaptureHeader after{};
+        if (!prefbar::dmap::read(ctx, hook->slot, &after, sizeof(after)))
+            return false;
+
+        if (before.lock == 0 && after.lock == 0 &&
+            before.generation == snapshot.generation &&
+            after.generation == snapshot.generation &&
+            snapshot.generation != 0 && snapshot.count <= kMaxDcbs) {
+            *out = snapshot;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
-    uint64_t count = 0, addrs = 0, sizes = 0;
-    if (cap.kind == 0 || cap.kind == 1) {
-        count = cap.rdi;
-        addrs = cap.rsi;
-        sizes = cap.rdx;
-    } else {
-        count = cap.rsi;
-        addrs = cap.rdx;
-        sizes = cap.rcx;
-    }
-    if (count == 0 || count > kMaxDcbs || !addrs || !sizes)
-        return false;
-
-    uint64_t addr_values[kMaxDcbs] = {};
-    uint32_t size_values[kMaxDcbs] = {};
-    if (!prefbar::dmap::read(ctx, addrs, addr_values,
-                             count * sizeof(addr_values[0])) ||
-        !prefbar::dmap::read(ctx, sizes, size_values,
-                             count * sizeof(size_values[0])))
+    const uint32_t count = cap.count;
+    if (count == 0 || count > kMaxDcbs)
         return false;
 
     if (g_state.log_count < 8) {
         ++g_state.log_count;
         prefbar_debug_event(
             3, "render.bc.capture",
-            "GNM submit kind=%u count=%llu dcb0=0x%llx size0=%u",
-            static_cast<unsigned>(cap.kind),
-            static_cast<unsigned long long>(count),
-            static_cast<unsigned long long>(addr_values[0]),
-            static_cast<unsigned>(size_values[0]));
+            "GNM submit kind=%u count=%u dcb0=0x%llx size0=%u",
+            static_cast<unsigned>(cap.kind), static_cast<unsigned>(count),
+            static_cast<unsigned long long>(cap.dcb_addrs[0]),
+            static_cast<unsigned>(cap.dcb_sizes[0]));
     }
-
-    uint16_t output_w = 0, output_h = 0, output_hz = 0;
-    int have_hz = 0;
-    (void)prefbar_video_out_get(&output_w, &output_h, &output_hz, &have_hz);
 
     uint16_t best_w = 0, best_h = 0;
     uint32_t best_draws = 0;
-    for (uint64_t i = 0; i < count; ++i) {
-        if (!addr_values[i] || size_values[i] < 16)
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t dcb_address = cap.dcb_addrs[i];
+        const uint32_t dcb_size = cap.dcb_sizes[i];
+        if (!dcb_address || dcb_size < 16)
             continue;
+
+        uint64_t physical = 0;
+        uint64_t physical_limit = 0;
+        if (!prefbar::dmap::translate(ctx, dcb_address, &physical,
+                                     &physical_limit)) {
+            prefbar_debug_event(4, "render.bc.dcb.unmapped",
+                                "submitted DCB 0x%llx is not mapped in the BC process",
+                                static_cast<unsigned long long>(dcb_address));
+            continue;
+        }
+
         const uint32_t bytes =
-            size_values[i] > kMaxDcbBytes ? kMaxDcbBytes : size_values[i];
+            dcb_size > kMaxDcbBytes ? kMaxDcbBytes : dcb_size;
         pm4::ScanConfig cfg{};
         cfg.max_dwords = bytes / 4;
         cfg.max_ib_depth = 2;
@@ -491,13 +575,17 @@ bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
                 return false;
             return prefbar::dmap::read(ctx, va, dst, static_cast<size_t>(n));
         };
-        pm4::scan(addr_values[i], bytes / 4, cfg, result, reader);
+        pm4::scan(dcb_address, bytes / 4, cfg, result, reader);
         if (!result.valid_pm4 || result.draws < best_draws)
             continue;
-        uint16_t w = 0, h = 0;
-        if (pm4::pick_mode(result, output_w, output_h, &w, &h)) {
-            best_w = w;
-            best_h = h;
+
+        uint16_t width = 0, height = 0;
+        /* Do not filter PS4 BC candidates using VideoOut framebuffer values:
+         * OUTPUT is a distinct metric and the current reader is not a verified
+         * active HDMI mode source. */
+        if (pm4::pick_mode(result, 0, 0, &width, &height)) {
+            best_w = width;
+            best_h = height;
             best_draws = result.draws;
         }
     }
@@ -523,9 +611,7 @@ bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
         g_state.pick_ns = now;
         g_state.have_pick = true;
     }
-    if (!g_state.have_pick)
-        return false;
-    return true;
+    return g_state.have_pick;
 }
 
 } // namespace
@@ -549,9 +635,10 @@ extern "C" int prefbar_render_resolution_bc_sample(int pid, uint16_t* width,
         return 0;
     }
 
-    if (!g_state.attempted) {
-        g_state.attempted = true;
-        (void)setup_hooks(ctx);
+    const uint64_t attempt_time = monotonic_ns();
+    if (!g_state.attempted && attempt_time >= g_state.next_attempt_ns) {
+        g_state.next_attempt_ns = attempt_time + 5ULL * kSecond;
+        g_state.attempted = setup_hooks(ctx);
     }
 
     for (size_t i = 0; i < sizeof(g_state.hooks) / sizeof(g_state.hooks[0]);
@@ -559,9 +646,9 @@ extern "C" int prefbar_render_resolution_bc_sample(int pid, uint16_t* width,
         CaptureSlot cap{};
         if (!read_capture(ctx, &cap, &g_state.hooks[i]))
             continue;
-        if (cap.gen == g_state.last_gen)
+        if (cap.generation == g_state.hooks[i].last_gen)
             continue;
-        g_state.last_gen = cap.gen;
+        g_state.hooks[i].last_gen = cap.generation;
         g_state.capture_seen = true;
         if (scan_capture(ctx, cap)) {
             picked = 1;
@@ -579,7 +666,12 @@ extern "C" int prefbar_render_resolution_bc_sample(int pid, uint16_t* width,
                                  : (!g_state.capture_seen
                                         ? "GNM hooks installed, no submit captured"
                                         : "GNM submit captured, no PM4 scene pass");
-        log_once(&g_state.last_log_ns, 4, "render.bc.idle", "%s", reason);
+        const char* idle_key = g_state.installed <= 0
+                                   ? "render.bc.idle.hook"
+                                   : (!g_state.capture_seen
+                                          ? "render.bc.idle.capture"
+                                          : "render.bc.idle.pm4");
+        log_once(&g_state.last_log_ns, 4, idle_key, "%s", reason);
     }
     pthread_mutex_unlock(&g_mutex);
     return picked ? 1 : 0;

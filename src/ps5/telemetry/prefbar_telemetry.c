@@ -129,7 +129,7 @@ static uint64_t now_ns(void)
 #define DBG_INFO 3
 #define DBG_TRACE 4
 
-#define DBG_MAX_KEYS 40
+#define DBG_MAX_KEYS 96
 #define DBG_MAX_TOASTS 30
 #define DBG_LOG_MAX (64 * 1024)
 #define DBG_STARTUP_NOTICE_DELAY_NS (3ull * 1000000000ull)
