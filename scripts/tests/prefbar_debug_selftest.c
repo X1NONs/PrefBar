@@ -35,6 +35,7 @@ static void reset(const char *conf)
     }
     memset(&g_dbg, 0, sizeof g_dbg);
     memset(&g_render_resolution, 0, sizeof g_render_resolution);
+    memset(&g_output_resolution, 0, sizeof g_output_resolution);
     g_sim_toasts = 0;
 }
 
@@ -466,15 +467,40 @@ static void test_config_header_upgrades_any_release(void)
               previous_versions[i]);
         if (body)
         {
-            static const char expected_migration[] =
-                "\n[notifications]\nwarning_notifications=0\n\n[telemetry]\nshow_render_resolution=0\n";
+            static const char render_insert[] =
+                "show_render_resolution=0\nshow_resolution=1\n";
+            static const char expected_notifications[] =
+                "\n[notifications]\nwarning_notifications=0\n\n";
             const size_t original_body_len = sizeof(config_body) - 1;
-            CHECK(strncmp(body + 1, config_body, original_body_len) == 0,
-                  "version %s config should preserve all original comments and settings",
+            const char *input_section = strstr(config_body, "[input]\n");
+            CHECK(input_section != NULL,
+                  "version %s test config should contain the input section",
                   previous_versions[i]);
-            CHECK(strcmp(body + 1 + original_body_len, expected_migration) == 0,
-                  "version %s config should append only the new default warning setting",
-                  previous_versions[i]);
+            if (input_section)
+            {
+                const size_t prefix_len = (size_t)(input_section - config_body);
+                const size_t insert_len = sizeof(render_insert) - 1;
+                const size_t suffix_len = original_body_len - prefix_len;
+                const size_t expected_len = prefix_len + insert_len + suffix_len;
+                char expected_body[4096];
+                CHECK(expected_len < sizeof(expected_body),
+                      "version %s expected migration output should fit",
+                      previous_versions[i]);
+                if (expected_len < sizeof(expected_body))
+                {
+                    memcpy(expected_body, config_body, prefix_len);
+                    memcpy(expected_body + prefix_len, render_insert, insert_len);
+                    memcpy(expected_body + prefix_len + insert_len,
+                           config_body + prefix_len, suffix_len);
+                    expected_body[expected_len] = '\0';
+                    CHECK(strncmp(body + 1, expected_body, expected_len) == 0,
+                          "version %s config should preserve all original comments and settings",
+                          previous_versions[i]);
+                    CHECK(strcmp(body + 1 + expected_len, expected_notifications) == 0,
+                          "version %s config should append only the new default settings",
+                          previous_versions[i]);
+                }
+            }
         }
         CHECK(actual_len > 0,
               "version %s config should not be empty", previous_versions[i]);
@@ -899,9 +925,15 @@ static void test_power_sensor_and_row(void)
     g_render_resolution.available = 1;
     g_render_resolution.width = 2560;
     g_render_resolution.height = 1440;
+    g_output_resolution.available = 1;
+    g_output_resolution.width = 3840;
+    g_output_resolution.height = 2160;
+    g_output_resolution.hz = 120;
+    g_output_resolution.have_hz = 1;
     n = build_rows(&cfg, &report, &sens, rows);
-    CHECK(n == PREFBAR_ROWS && strstr(rows[3], "RENDER 2560x1440") != NULL,
-          "all 13 metrics plus two diagnostics should fit (%d/%d)", n, PREFBAR_ROWS);
+    CHECK(n == PREFBAR_ROWS && strstr(rows[3], "RENDER 2560x1440") != NULL &&
+              strstr(rows[4], "OUTPUT 3840x2160@120") != NULL,
+          "all 14 metrics plus two diagnostics should fit (%d/%d)", n, PREFBAR_ROWS);
 }
 
 static void test_render_resolution_row_and_status(void)

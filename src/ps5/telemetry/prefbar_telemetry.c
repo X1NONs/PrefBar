@@ -70,6 +70,8 @@
 extern int prefbar_game_process_ready(void);
 extern int prefbar_game_process_pid(void);
 extern int prefbar_render_resolution_sample(int pid, uint16_t *width, uint16_t *height);
+extern int prefbar_render_resolution_bc_sample(int pid, uint16_t *width, uint16_t *height);
+extern int prefbar_video_out_get(uint16_t *width, uint16_t *height, uint16_t *hz, int *have_hz);
 extern uint64_t prefbar_game_session_generation(void);
 #endif
 
@@ -384,6 +386,7 @@ static int migration_config_key_index(const char *line)
         "show_cpu_clock",
         "show_gpu_clock",
         "show_render_resolution",
+        "show_resolution",
         "gpu_temp_label",
         "warning_notifications"
     };
@@ -415,7 +418,7 @@ static int migration_config_key_index(const char *line)
  */
 static void deduplicate_migrated_config_options(void)
 {
-    enum { KEY_COUNT = 16 };
+    enum { KEY_COUNT = 18 };
     config_migration_line_t *lines =
         (config_migration_line_t *)calloc(PREFBAR_CONFIG_MAX_LINES, sizeof(*lines));
     if (!lines)
@@ -671,6 +674,8 @@ static void migrate_config_options(void)
         !read_config_value("show_gpu_clock", value, sizeof(value));
     const int add_show_render_resolution =
         !read_config_value("show_render_resolution", value, sizeof(value));
+    const int add_show_resolution =
+        !read_config_value("show_resolution", value, sizeof(value));
     const int add_gpu_temp_label =
         !read_config_value("gpu_temp_label", value, sizeof(value));
     const int add_warning_notifications =
@@ -681,7 +686,7 @@ static void migrate_config_options(void)
         !add_show_1percent_low && !add_show_cpu_usage && !add_show_cpu_temp &&
         !add_show_gpu_temp && !add_show_ram && !add_show_vram &&
         !add_show_power && !add_show_cpu_clock && !add_show_gpu_clock &&
-        !add_show_render_resolution && !add_gpu_temp_label)
+        !add_show_render_resolution && !add_show_resolution && !add_gpu_temp_label)
     {
         update_config_header();
         return;
@@ -713,7 +718,7 @@ static void migrate_config_options(void)
     if (add_show_frametime || add_show_1percent_low || add_show_cpu_usage ||
         add_show_cpu_temp || add_show_gpu_temp || add_show_ram || add_show_vram ||
         add_show_power || add_show_cpu_clock || add_show_gpu_clock ||
-        add_show_render_resolution || add_gpu_temp_label)
+        add_show_render_resolution || add_show_resolution || add_gpu_temp_label)
     {
         (void)fputs("\n[telemetry]\n", f);
         if (add_show_frametime)
@@ -738,6 +743,8 @@ static void migrate_config_options(void)
             (void)fputs("show_gpu_clock=1\n", f);
         if (add_show_render_resolution)
             (void)fputs("show_render_resolution=0\n", f);
+        if (add_show_resolution)
+            (void)fputs("show_resolution=1\n", f);
         if (add_gpu_temp_label)
             (void)fputs("gpu_temp_label=gpu\n", f);
     }
@@ -793,6 +800,7 @@ static void ensure_default_config_file(void)
         "show_ram=1\n"
         "show_vram=1\n"
         "show_power=1\n"
+        "show_resolution=1\n"
         "show_render_resolution=0\n\n"
         "[input]\n"
         "touchpad_toggle=1\n\n"
@@ -2020,7 +2028,17 @@ typedef struct
     uint16_t height;
 } render_resolution_state_t;
 
+typedef struct
+{
+    int available;
+    int have_hz;
+    uint16_t width;
+    uint16_t height;
+    uint16_t hz;
+} output_resolution_state_t;
+
 static render_resolution_state_t g_render_resolution;
+static output_resolution_state_t g_output_resolution;
 
 static void format_kv(const report_t *r, const sensors_t *s, char *buf, size_t n)
 {
@@ -2061,6 +2079,14 @@ static void format_kv(const report_t *r, const sensors_t *s, char *buf, size_t n
         app(buf, n, "render_resolution=%ux%u\nrender_width=%u\nrender_height=%u\n",
             (unsigned)g_render_resolution.width, (unsigned)g_render_resolution.height,
             (unsigned)g_render_resolution.width, (unsigned)g_render_resolution.height);
+    if (g_output_resolution.available)
+    {
+        app(buf, n, "output_resolution=%ux%u\noutput_width=%u\noutput_height=%u\n",
+            (unsigned)g_output_resolution.width, (unsigned)g_output_resolution.height,
+            (unsigned)g_output_resolution.width, (unsigned)g_output_resolution.height);
+        if (g_output_resolution.have_hz)
+            app(buf, n, "output_refresh_hz=%u\n", (unsigned)g_output_resolution.hz);
+    }
 }
 
 static void write_file_atomic(const char *name, const char *text)
@@ -2094,6 +2120,7 @@ typedef struct
     int show_gpu_temp, show_gpu_clock, show_fan_duty;
     int gpu_temp_label_soc;
     int show_ram, show_vram, show_power, show_render_resolution;
+    int show_resolution;
     int overlay_horizontal, overlay_horizontal_spacing, overlay_horizontal_align;
     int overlay_format;
     int touchpad_toggle;
@@ -2193,6 +2220,24 @@ static void append_compact_value(char *values, size_t values_size,
     app(values, values_size, "%s", value);
 }
 
+static void format_output_resolution(char *buf, size_t n)
+{
+    if (!buf || n == 0)
+        return;
+    buf[0] = '\0';
+    if (!g_output_resolution.available)
+        return;
+    if (g_output_resolution.have_hz)
+        snprintf(buf, n, "OUTPUT %ux%u@%u",
+                 (unsigned)g_output_resolution.width,
+                 (unsigned)g_output_resolution.height,
+                 (unsigned)g_output_resolution.hz);
+    else
+        snprintf(buf, n, "OUTPUT %ux%u",
+                 (unsigned)g_output_resolution.width,
+                 (unsigned)g_output_resolution.height);
+}
+
 static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s,
                       char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN])
 {
@@ -2227,6 +2272,11 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
         snprintf(row, sizeof row, "RENDER %ux%u",
                  (unsigned)g_render_resolution.width,
                  (unsigned)g_render_resolution.height);
+        append_overlay_row(rows, &n, row);
+    }
+    if (cfg->show_resolution && g_output_resolution.available)
+    {
+        format_output_resolution(row, sizeof row);
         append_overlay_row(rows, &n, row);
     }
 
@@ -2296,6 +2346,11 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
             snprintf(row, sizeof row, "RENDER %ux%u",
                      (unsigned)g_render_resolution.width,
                      (unsigned)g_render_resolution.height);
+            append_overlay_row(rows, &n, row);
+        }
+        if (cfg->show_resolution && g_output_resolution.available)
+        {
+            format_output_resolution(row, sizeof row);
             append_overlay_row(rows, &n, row);
         }
 
@@ -2664,6 +2719,7 @@ static void config_defaults(config_t *c)
     c->show_vram = 1;
     c->show_power = 1;
     c->show_render_resolution = 0;
+    c->show_resolution = 1;
     c->overlay_horizontal = 0;
     c->overlay_horizontal_spacing = PREFBAR_HORIZONTAL_SPACING_MEDIUM;
     c->overlay_horizontal_align = PREFBAR_HORIZONTAL_ALIGN_CENTER;
@@ -2759,6 +2815,7 @@ static void config_apply_value(config_t *c, const char *key, const char *value)
     CONFIG_INT("show_vram", show_vram, 1, 0, 1)
     CONFIG_INT("show_power", show_power, 1, 0, 1)
     CONFIG_INT("show_render_resolution", show_render_resolution, 0, 0, 1)
+    CONFIG_INT("show_resolution", show_resolution, 1, 0, 1)
     CONFIG_INT("overlay_horizontal", overlay_horizontal, 0, 0, 1)
     if (strcmp(key, "overlay_format") == 0)
     {
@@ -3117,6 +3174,43 @@ static int prefbar_run(int install_signals, int lock)
             if (cfg.sensors)
                 sensors_read(&sens, &cpuu, t);
 
+            /* RES is a system-wide output mode; it is available with or
+             * without a game and is never used as a RENDER fallback. */
+            {
+                const int was_available = g_output_resolution.available;
+                const uint16_t old_width = g_output_resolution.width;
+                const uint16_t old_height = g_output_resolution.height;
+                const uint16_t old_hz = g_output_resolution.hz;
+                const int old_have_hz = g_output_resolution.have_hz;
+                memset(&g_output_resolution, 0, sizeof(g_output_resolution));
+#if defined(PREFBAR_EMBED) && !defined(PREFBAR_SIM)
+                if (cfg.show_resolution)
+                {
+                    uint16_t output_width = 0;
+                    uint16_t output_height = 0;
+                    uint16_t output_hz = 0;
+                    int have_hz = 0;
+                    if (prefbar_video_out_get(&output_width, &output_height,
+                                              &output_hz, &have_hz))
+                    {
+                        g_output_resolution.available = 1;
+                        g_output_resolution.width = output_width;
+                        g_output_resolution.height = output_height;
+                        g_output_resolution.hz = output_hz;
+                        g_output_resolution.have_hz = have_hz;
+                        if (!was_available || old_width != output_width ||
+                            old_height != output_height ||
+                            old_have_hz != have_hz || old_hz != output_hz)
+                            dbg_event(DBG_INFO, "res.pick",
+                                      "output mode: %ux%u%s",
+                                      (unsigned)output_width,
+                                      (unsigned)output_height,
+                                      have_hz ? " with refresh" : "");
+                    }
+                }
+#endif
+            }
+
             /* RENDER is opt-in. The controller publishes only a game PID that
              * passed its existing stability gate; the probe does not scan for
              * or select an arbitrary process itself. */
@@ -3132,9 +3226,12 @@ static int prefbar_run(int install_signals, int lock)
                     uint16_t render_width = 0;
                     uint16_t render_height = 0;
                     if (render_pid > 0 &&
-                        prefbar_render_resolution_sample(render_pid,
-                                                         &render_width,
-                                                         &render_height))
+                        (prefbar_render_resolution_sample(render_pid,
+                                                          &render_width,
+                                                          &render_height) ||
+                         prefbar_render_resolution_bc_sample(render_pid,
+                                                             &render_width,
+                                                             &render_height)))
                     {
                         g_render_resolution.available = 1;
                         g_render_resolution.width = render_width;
@@ -3245,6 +3342,12 @@ static int prefbar_run(int install_signals, int lock)
                 app(txt, sizeof txt, "RENDER %ux%u\n",
                     (unsigned)g_render_resolution.width,
                     (unsigned)g_render_resolution.height);
+            if (g_output_resolution.available)
+            {
+                char res_row[48];
+                format_output_resolution(res_row, sizeof res_row);
+                app(txt, sizeof txt, "%s\n", res_row);
+            }
             if (dce_error_reported)
                 app(txt, sizeof txt,
                     "PrefBar: cannot read /dev/dce during an active game\n");

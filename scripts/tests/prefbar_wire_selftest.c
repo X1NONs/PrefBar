@@ -21,7 +21,7 @@ static prefbar_wire_t good(void)
 int main(void)
 {
     prefbar_wire_t p;
-    CHECK(sizeof(prefbar_wire_t) == 1485);
+    CHECK(sizeof(prefbar_wire_t) == 1581);
     CHECK(offsetof(prefbar_wire_t, text) == 45);
     p = good(); { unsigned char b[4]; memcpy(b, &p.magic, 4); CHECK(!memcmp(b, "PBAR", 4)); }
     p = good(); CHECK(prefbar_wire_valid(&p, sizeof p) == 1);

@@ -285,7 +285,8 @@
                   </div>
                   <div class="section-kicker" style="margin-top:21px">Rendering</div>
                   <div class="metric-grid">
-                    <div class="metric-item"><div><div class="metric-title">Internal render resolution</div><div class="metric-sub">Dominant 3D scene extent; experimental and PS5-native titles only.</div></div><label class="switch"><input type="checkbox" id="show_render_resolution"><span class="track"></span></label></div>
+                    <div class="metric-item"><div><div class="metric-title">Output resolution</div><div class="metric-sub">HDMI mode and refresh (RES).</div></div><label class="switch"><input type="checkbox" id="show_resolution" checked><span class="track"></span></label></div>
+                    <div class="metric-item"><div><div class="metric-title">Internal render resolution</div><div class="metric-sub">Dominant 3D scene extent; experimental, PS5-native and PS4 BC.</div></div><label class="switch"><input type="checkbox" id="show_render_resolution"><span class="track"></span></label></div>
                   </div>
                   <div class="section-kicker" style="margin-top:21px">Memory & power</div>
                   <div class="metric-grid">
@@ -385,7 +386,7 @@
       overlay_format: 'compact', overlay_horizontal: '0', overlay_horizontal_spacing: 'medium', overlay_horizontal_align: 'center',
       sensors: true, show_fps: true, show_frametime: true, show_1percent_low: true, show_cpu_usage: true, show_cpu_temp: true, show_cpu_clock: true,
       show_gpu_temp: true, gpu_temp_label: 'gpu', show_gpu_clock: true, show_fan_duty: true, show_ram: true, show_vram: true, show_power: true,
-      show_render_resolution: false,
+      show_render_resolution: false, show_resolution: true,
       notifications: true, startup_notification: true, error_notifications: true, warning_notifications: false, debug_notifications: true, debug_notify: '3', notify_sec: '0',
       touchpad_toggle: true, diag: false, poll_us: '2000'
     };
@@ -435,12 +436,14 @@
         vram: sensor && s.show_vram ? 'VRAM 58%' : '',
         fan: sensor && s.show_fan_duty ? 'Fan: 44%' : '',
         power: sensor && s.show_power ? 'PWR 118 W' : '',
+        outputResolution: s.show_resolution ? 'OUTPUT 3840x2160@120' : '',
         renderResolution: s.show_render_resolution ? 'RENDER 2560x1440' : ''
       };
 
       if (s.overlay_format === 'classic') {
         // Legacy/v0.2.x presentation: no repeated CPU prefix for every reading.
         push([metrics.fps, metrics.ft, metrics.low]);
+        if (metrics.outputResolution) rows.push(metrics.outputResolution);
         if (metrics.renderResolution) rows.push(metrics.renderResolution);
 
         const cpu = [];
@@ -459,6 +462,7 @@
         if (metrics.power) rows.push(metrics.power);
       } else {
         push([metrics.fps, metrics.ft, metrics.low], ' | ');
+        if (metrics.outputResolution) rows.push(metrics.outputResolution);
         if (metrics.renderResolution) rows.push(metrics.renderResolution);
         if ([metrics.cpuUsage, metrics.cpuTemp, metrics.cpuClock].some(Boolean)) {
           push([`CPU: ${[metrics.cpuUsage, metrics.cpuTemp, metrics.cpuClock].filter(Boolean).join(' | ')}`], '');
@@ -573,7 +577,7 @@
     function generateConfig() {
       const s = readState();
       const bool = v => v ? '1' : '0';
-      return `# PrefBar 0.3.1 configuration\n\n[notifications]\nnotifications=${bool(s.notifications)}\nstartup_notification=${bool(s.startup_notification)}\nerror_notifications=${bool(s.error_notifications)}\nwarning_notifications=${bool(s.warning_notifications)}\ndebug_notifications=${bool(s.debug_notifications)}\ndebug_notify=${s.debug_notify}\nnotify_sec=${s.notify_sec}\n\n[overlay]\noverlay=${bool(s.overlay)}\ntext_color=${s.text_color}\ntext_shadow=${bool(s.text_shadow)}\noverlay_mode=${s.overlay_mode}\noverlay_font=${s.overlay_font}\noverlay_corner=${s.overlay_corner}\noverlay_x=${s.overlay_x}\noverlay_y=${s.overlay_y}\noverlay_format=${s.overlay_format}\noverlay_horizontal=${s.overlay_horizontal}\noverlay_horizontal_spacing=${s.overlay_horizontal_spacing}\noverlay_horizontal_align=${s.overlay_horizontal_align}\n\n[telemetry]\nsensors=${bool(s.sensors)}\nshow_fps=${bool(s.show_fps)}\nshow_frametime=${bool(s.show_frametime)}\nshow_1percent_low=${bool(s.show_1percent_low)}\nshow_cpu_usage=${bool(s.show_cpu_usage)}\nshow_cpu_temp=${bool(s.show_cpu_temp)}\nshow_cpu_clock=${bool(s.show_cpu_clock)}\nshow_gpu_temp=${bool(s.show_gpu_temp)}\ngpu_temp_label=${s.gpu_temp_label}\nshow_gpu_clock=${bool(s.show_gpu_clock)}\nshow_fan_duty=${bool(s.show_fan_duty)}\nshow_ram=${bool(s.show_ram)}\nshow_vram=${bool(s.show_vram)}\nshow_power=${bool(s.show_power)}\nshow_render_resolution=${bool(s.show_render_resolution)}\n\n[input]\ntouchpad_toggle=${bool(s.touchpad_toggle)}\n\n[diagnostics]\ndiag=${bool(s.diag)}\npoll_us=${s.poll_us}\n`;
+      return `# PrefBar 0.3.1 configuration\n\n[notifications]\nnotifications=${bool(s.notifications)}\nstartup_notification=${bool(s.startup_notification)}\nerror_notifications=${bool(s.error_notifications)}\nwarning_notifications=${bool(s.warning_notifications)}\ndebug_notifications=${bool(s.debug_notifications)}\ndebug_notify=${s.debug_notify}\nnotify_sec=${s.notify_sec}\n\n[overlay]\noverlay=${bool(s.overlay)}\ntext_color=${s.text_color}\ntext_shadow=${bool(s.text_shadow)}\noverlay_mode=${s.overlay_mode}\noverlay_font=${s.overlay_font}\noverlay_corner=${s.overlay_corner}\noverlay_x=${s.overlay_x}\noverlay_y=${s.overlay_y}\noverlay_format=${s.overlay_format}\noverlay_horizontal=${s.overlay_horizontal}\noverlay_horizontal_spacing=${s.overlay_horizontal_spacing}\noverlay_horizontal_align=${s.overlay_horizontal_align}\n\n[telemetry]\nsensors=${bool(s.sensors)}\nshow_fps=${bool(s.show_fps)}\nshow_frametime=${bool(s.show_frametime)}\nshow_1percent_low=${bool(s.show_1percent_low)}\nshow_cpu_usage=${bool(s.show_cpu_usage)}\nshow_cpu_temp=${bool(s.show_cpu_temp)}\nshow_cpu_clock=${bool(s.show_cpu_clock)}\nshow_gpu_temp=${bool(s.show_gpu_temp)}\ngpu_temp_label=${s.gpu_temp_label}\nshow_gpu_clock=${bool(s.show_gpu_clock)}\nshow_fan_duty=${bool(s.show_fan_duty)}\nshow_ram=${bool(s.show_ram)}\nshow_vram=${bool(s.show_vram)}\nshow_power=${bool(s.show_power)}\nshow_resolution=${bool(s.show_resolution)}\nshow_render_resolution=${bool(s.show_render_resolution)}\n\n[input]\ntouchpad_toggle=${bool(s.touchpad_toggle)}\n\n[diagnostics]\ndiag=${bool(s.diag)}\npoll_us=${s.poll_us}\n`;
     }
     $('copyConfig').addEventListener('click', async () => {
       const value = $('config-output').textContent;

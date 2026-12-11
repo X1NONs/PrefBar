@@ -1,0 +1,254 @@
+# PS4 BC RENDER — handoff / blocker write-up
+
+## 1. Goal
+
+Add a `RENDER` metric for PS4 games in the PS5 backward-compatibility environment:
+the game's **internal** render extent, not the HDMI output mode.
+
+The PS5-native path already exists and works. This work adds:
+
+- `OUTPUT` (RES): display/output mode. Done.
+- PS4 BC `RENDER`: GNM submission observation + PM4 parsing. Hook install is the current blocker.
+
+## 2. What is implemented
+
+| Area | File |
+|---|---|
+| Shared cross-process DMAP read/write | `include/prefbar/proc_dmap.hpp`, `src/ps5/proc_dmap.cpp` |
+| RES / video-out reader | `include/prefbar/video_out.hpp`, `src/ps5/video_out.cpp` |
+| PS5-native RENDER | `src/ps5/render_resolution.cpp`, `include/prefbar/ctx_shadow.hpp` |
+| PS4 BC RENDER backend | `src/ps5/render_resolution_bc.cpp` |
+| PM4 decoder (ported from OnionHEN) | `include/prefbar/pm4_scan.hpp` |
+| x86-64 prologue length decoder | `src/ps5/compat/hde64.{h,cpp}`, `table64.h` |
+| Telemetry/config/web integration | `src/ps5/telemetry/prefbar_telemetry.c`, `web/backend/web_server.cpp`, `web/index.html` |
+| Reference sources | Not vendored in this branch; upstream URLs in §9 |
+
+Local test payloads for hardware runs (not committed): `RenderTest_1..4.elf`.
+Latest: `RenderTest_4.elf` sha256 `410defd16484c3cae7ee4a61a0ec3810cf5e4c78c6e92b1fe34b98f5e00b5c79`
+
+## 3. Current hardware result
+
+From `RenderTest_4` on a PS4 BC title (`CUSA00093`):
+
+```text
+[   21.042] INFO render.bc.setup  GNM handle=53
+[   21.043] WARN render.bc.alloc  GNM module has no usable text tail
+[   21.044] TRC  render.bc.idle   GNM present, hook not installed
+...
+[   51.072] TRC  render.bc.idle   GNM present, hook not installed
+```
+
+So:
+
+- BC process detection works.
+- `libSceGnmDriver` is found (`handle=53`).
+- Hook install fails during **module text/cave allocation**, before any PM4 logic runs.
+- No `render.bc.hook`, `render.bc.capture`, or `render.bc.pick` lines.
+
+## 4. Important discovery: debug-log cooldown hides diagnostics
+
+`prefbar_debug_event()` deduplicates by **key** with a cooldown (see `dbg_vevent` in
+`src/ps5/telemetry/prefbar_telemetry.c`). Reusing `render.bc.setup` or
+`render.bc.alloc` within the cooldown suppresses later lines.
+
+Consequences in the log above:
+
+- `render.bc.setup GNM base=0x...` was suppressed because `render.bc.setup GNM handle=53`
+  used the same key just before it.
+- The detailed failure line from `align_segments()` (`no tail/cave exec=... data_end=...`)
+  is logged with key `render.bc.alloc`, then `setup_hooks()` logs the generic
+  `GNM module has no usable text tail` with the **same key** immediately after.
+  One of them is suppressed. We cannot currently tell whether:
+  - ELF/phdr parsing failed, or
+  - the text tail / data tail / code-cave search failed.
+
+**First fix: give every diagnostic sample a unique key** (e.g. `render.bc.elf`,
+`render.bc.phdr`, `render.bc.seg`, `render.bc.tail`, `render.bc.cave`,
+`render.bc.nid.xbxNatawohc`, `render.bc.hook.xbxNatawohc`). Or combine each stage
+into one multi-line key. Do not rely on repeated same-key lines.
+
+## 5. Likely allocation failure causes
+
+`align_segments()` in `src/ps5/render_resolution_bc.cpp` currently:
+
+1. Reads an ELF header at `kernel_dynlib_mapbase_addr(pid, handle)` (scans forward
+   up to `0x4000` for `\x7fELF`).
+2. Reads program headers at `base + e_phoff`.
+3. Finds the highest `PF_X` segment end and a `PF_W` segment end.
+4. Tries padding after the segment end (text tail, then data tail).
+5. Falls back to scanning the last 1 MiB of the exec segment for a `0x100`-byte
+   run of `0x00`/`0xCC` (code cave).
+
+Possible failures:
+
+- `kernel_dynlib_mapbase_addr` does **not** point at the mapped ELF header for this
+  module, and the forward scan does not find it (header may be before `base` or
+  unmapped).
+- ELF header is readable but program headers are not mapped at `base + e_phoff`.
+- Segment `p_memsz` ends exactly on a page boundary, so there is no tail padding.
+- The last 1 MiB of exec text contains no long zero/0xCC run.
+- The data-tail/cave path is reached, but the detailed line is suppressed by the
+  cooldown (see §4), so the log looks like a generic failure.
+
+OnionHEN does not rely on the mapped ELF header. Its `libonion_rtld`
+(`source/libonion_rtld/`) gets module sections from runtime module metadata and
+carves a trampoline from section tails. That is why its BC hook works.
+
+## 6. Recommended next steps (ordered)
+
+### Step 1 — Fix diagnostics (required before further guessing)
+
+- Use unique log keys per stage.
+- Log:
+  - `base` value and whether ELF magic was found at `base`, `base+off`, or `base-off`.
+  - `e_phnum`, `e_phentsize`, `e_phoff`.
+  - Each `PT_LOAD`: `vaddr`, `memsz`, `flags`, computed `start/end`.
+  - Text/data tail candidates and the cave search range.
+  - Each resolved NID address and each hook install result.
+
+### Step 2 — Replace in-memory ELF parsing with a robust module-range discovery
+
+Preferred options, in order:
+
+1. **On-disk module parse**
+   Read `/system/common/lib/libSceGnmDriver.sprx` (and `/system/priv/lib/...`) from
+   the controller, parse its ELF section/program headers, use `sh_addr`/`p_vaddr`
+   with the runtime `base` to compute a section tail. This avoids needing mapped
+   headers.
+
+2. **Mapped-page scan around the GNM module**
+   Starting at `base`, walk pages with `prefbar::dmap::translate()` and
+   `kernel_get_vmem_protection(pid, addr, 0x1000)`:
+   - collect readable/executable pages,
+   - stop after a bounded window (e.g. 16 MiB or N unmapped pages),
+   - search for a `0x100`-byte `0x00`/`0xCC` cave inside an executable page.
+   This avoids ELF headers entirely and is read-only until the hook install.
+
+3. **Port minimal `libonion_rtld`**
+   Use runtime module metadata (`enumerate_modules`, `find_module_by_name`,
+   `ModuleSection`, `SectionTailAllocator`). This is the proven OnionHEN path but
+   pulls in more code.
+
+### Step 3 — Verify hooks install and fire
+
+- Log NID resolution for all four:
+  - `Ga6r7H6Y0RI` — `sceGnmSubmitAndFlipCommandBuffersForWorkload`
+  - `xbxNatawohc` — `sceGnmSubmitAndFlipCommandBuffers`
+  - `jRcI8VcgTz4` — `sceGnmSubmitCommandBuffersForWorkload`
+  - `zwY0YV91TTI` — `sceGnmSubmitCommandBuffers`
+- After install, expect `render.bc.ready N GNM submit hook(s) active`.
+- Then `render.bc.capture ... dcb0=0x... size0=...` on the first submit.
+- Current idle message distinguishes:
+  - `GNM present, hook not installed`
+  - `GNM hooks installed, no submit captured`
+  - `GNM submit captured, no PM4 scene pass`
+
+### Step 4 — Validate the captured DCB/GPU address
+
+`dcb_gpu_addrs[]` entries are GPU addresses. Confirm they translate with
+`prefbar::dmap::translate()` in the BC PID. If not, add the OpenGNM/Orbis
+GPU→CPU mapping for the observed value. Log the raw `dcb0` once. This is the next
+unknown after the hook installs.
+
+### Step 5 — PM4 pass selection
+
+`pm4_scan.hpp` already extracts screen-scissor and viewport-scale votes and follows
+`INDIRECT_BUFFER` chains. For PS4:
+
+- Viewport/scissor register offsets match PS4 GCN:
+  - `PA_SC_SCREEN_SCISSOR_TL/BR` = `0x028030/0x028034` → reg indices `0x0C/0x0D`
+  - `PA_CL_VPORT_XSCALE/YSCALE` = `0x02843C/0x028444` → reg indices `0x10F/0x111`
+- Depth register offsets differ from the PS5/GFX10 code:
+  - PS4 `DB_DEPTH_SIZE` = `0x028058` → index `0x16`
+  - PS4 `DB_Z_INFO` = `0x028040` → index `0x10`
+  Add depth-bound filtering using those PS4 offsets.
+
+## 7. OUTPUT / RES finding (not a PrefBar bug)
+
+Latest log:
+
+```text
+render.bc.setup (GNM handle present)
+res.videoout  output mode 3840x2160 pane 3840x2160 with refresh
+```
+
+`full` and `pane` are both `3840x2160`, so the PS5 video-out API really reports
+4K60. If the PS5 UI setting is 1080p, check the actual PS5
+Settings → Screen and Video → Video Output value, HDMI chain/AVR/capture card,
+and whether a 2160p mode is being forced. PrefBar currently reports what
+`sceVideoOutGetResolutionStatus` returns. PS5 has no 240 Hz output mode; 120 Hz
+is the maximum refresh enum in this API.
+
+## 8. Safety
+
+- The user's kernel panic was **kstuff**, not PrefBar. Still, the BC hook writes a
+  trampoline into game code and calls `kernel_mprotect` + DMAP `kernel_copyin`.
+  Treat it as experimental.
+- Once allocation is fixed, validate in stages:
+  1. resolve NIDs and log the planned patch without writing (dry-run),
+  2. install one hook and confirm it fires,
+  3. parse DCBs,
+  4. enable the overlay metric.
+- Avoid hooking while the title is actively submitting until the trampoline bytes
+  and prologue length are verified.
+
+## 9. References
+
+Upstream references (not vendored; clone from these URLs):
+
+- OnionHEN Mod, GPL-3.0-or-later — https://github.com/windystrife/onionhen-mod
+  - `source/libonion_fps/source/fps_bc.cpp` — GNM module/NID discovery + DMAP trampoline.
+  - `source/libonion_fps/include/onion/pm4_scan.hpp` — PM4 viewport/scissor scanner.
+  - `source/libonion_proc/source/proc_dmap.cpp` — DMAP read/write.
+  - `source/libonion_rtld/` — runtime module sections + `SectionTailAllocator`.
+  - `source/daemon/source/daemon_stats.cpp` — video-out (RES) reader.
+- OpenGNM — https://github.com/PS4-OpenGNM/opengnm
+  - `include/gnmdriver.h` — GNM submit signatures.
+  - `include/gnm_commandbuffer.h` — `GnmCommandBuffer` layout (0x40 bytes).
+  - `include/pm4/amdgfxregs.h` — GCN register byte offsets.
+  - `include/pm4/sid.h` — PM4 opcodes (`SET_CONTEXT_REG` 0x69, `INDIRECT_BUFFER` 0x3F/0x33).
+
+The OnionHEN Mod and OpenGNM source trees are **not** included in this
+repository. The code in this branch is a port/adaptation; use the upstream URLs
+above for the originals.
+
+Current ABI for the hook arguments (OpenGNM `gnmdriver.h`):
+
+```c
+int sceGnmSubmitAndFlipCommandBuffers(
+    uint32_t count, void* const dcb_gpu_addrs[],
+    uint32_t* dcb_sizes_in_bytes, void* const ccb_gpu_addrs[],
+    uint32_t* ccb_sizes_in_bytes, uint32_t vo_handle, uint32_t buf_idx,
+    uint32_t flip_mode, int64_t flip_arg);
+```
+
+Workload variants prepend `uint32_t workload`, so:
+- non-workload: `rdi=count, rsi=dcb_addrs, rdx=dcb_sizes`
+- workload: `rsi=count, rdx=dcb_addrs, rcx=dcb_sizes`
+
+## 10. Build / test
+
+```sh
+make test     # host tests
+make payload  # PS5 build
+# stage dist/Prefbar_V0.3.1.elf under a local RenderTest_N.elf name for hardware
+```
+
+Build outputs (`build-host/`, `build-ps5/`, `dist/`) and test payloads are
+git-ignored and must not be committed.
+
+Collect from hardware:
+
+- `/data/prefbar/debug.log`
+- `/data/prefbar/status.kv`
+
+The cleanest next log needs the full `game.detected` onward block, including the
+new unique-key `render.bc.*` stage lines.
+
+## 11. Bottom line
+
+The PM4 decoder and the BC submit-argument design are ready. The blocker is
+finding a safe code cave in the BC title. Do not rewrite the PM4 code yet. Fix the
+log cooldown, then replace in-memory ELF header parsing with on-disk section parsing
+or a mapped-exec-page cave scan. Once a hook installs and a submit is captured, the
+remaining work is GPU-address translation and depth-register tuning.

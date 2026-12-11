@@ -103,7 +103,11 @@ if(PREFBAR_BUILD_PS5)
         src/ps5/prefbar_controller.cpp
         src/ps5/firmware.cpp
         src/ps5/game_process.cpp
+        src/ps5/proc_dmap.cpp
+        src/ps5/video_out.cpp
         src/ps5/render_resolution.cpp
+        src/ps5/render_resolution_bc.cpp
+        src/ps5/compat/hde64.cpp
         src/ps5/shellui_injector.cpp
         src/ps5/shellui_hook_controller.cpp
         src/ps5/stable_shellui_injector.cpp

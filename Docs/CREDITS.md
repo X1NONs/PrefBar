@@ -12,3 +12,6 @@ PrefBar has its own controller organization, telemetry packet, telemetry worker 
 PrefBar-specific organization is centered on `src/ps5/prefbar_controller.cpp`, `src/ps5/telemetry/prefbar_telemetry.c`, `src/ps5/shellui_payload/`, and `include/prefbar/`.
 
 - **OnionHEN Mod** — OnionHEN Mod contributors, GPL-3.0-or-later: reference and adapted implementation for the GFX10 context-register shadow decoder, scene-pass selection, hysteresis tracker, and read-only DMAP translation used by the optional RENDER metric. https://github.com/windystrife/onionhen-mod
+- **OnionHEN Mod (PS4 BC)** — OnionHEN Mod contributors, GPL-3.0-or-later: GNM module/NID discovery and DMAP trampoline pattern (`fps_bc.cpp`), and the PM4 viewport/scissor scanner (`pm4_scan.hpp`) used by the experimental PS4 BC RENDER path. https://github.com/windystrife/onionhen-mod
+- **OpenGNM** — PS4-OpenGNM contributors: GNM submission signatures, `GnmCommandBuffer` layout, and PM4 register definitions used to validate the PS4 decoder. https://github.com/PS4-OpenGNM/opengnm
+- **Hacker Disassembler Engine 64** — Vyacheslav Patkov, 2008-2009: x86-64 prologue length decoder used by the PS4 BC trampoline (`src/ps5/compat/hde64.cpp`).
