@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,22 @@
 namespace prefbar::bc_trampoline {
 
 inline constexpr uint32_t kMaxDcbs = 8;
+
+/* The GNM entry page is execute-only. Do not use FF 25 [RIP+0] here:
+ * that instruction fetches its pointer as data from the execute-only page.
+ * MOVABS loads the target from instruction bytes, then JMP uses a register.
+ * R11 is caller-saved in the GNM SysV ABI and is not an argument register. */
+inline constexpr size_t kEntryPatchBytes = 13;
+using EntryPatch = std::array<uint8_t, kEntryPatchBytes>;
+
+inline EntryPatch make_entry_patch(uint64_t trampoline) {
+    EntryPatch patch{0x49, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0,
+                     0x41, 0xFF, 0xE3};
+    for (unsigned i = 0; i < sizeof(trampoline); ++i)
+        patch[2 + i] =
+            static_cast<uint8_t>(trampoline >> (8u * i));
+    return patch;
+}
 
 struct CaptureSlot {
     uint32_t lock;
