@@ -122,9 +122,11 @@ bool dmap_init(pid_t pid, DmapContext* context) {
 bool translate_user_va(const DmapContext& context, uint64_t address,
                        uint64_t* physical, uint64_t* physical_limit) {
     if (context.pid <= 0 || context.cr3 == 0 ||
+        context.cr3 > kPageTableTop - 0x1000ULL ||
         context.dmap_base == 0 || !physical)
         return false;
 
+    /* Validate CR3 before the first DMAP page-table read too. */
     uint64_t pml = context.cr3;
     for (int shift = 39; shift >= 12; shift -= 9) {
         const uint64_t index =
@@ -169,7 +171,9 @@ bool copyout_physical(const DmapContext& context, uint64_t physical,
                       uint64_t physical_limit, void* destination,
                       size_t length) {
     if (context.pid <= 0 || context.dmap_base == 0 || !destination ||
-        length == 0 || physical_limit < physical ||
+        length == 0 || physical > kPageTableTop ||
+        static_cast<uint64_t>(length) > kPageTableTop - physical ||
+        physical_limit < physical ||
         static_cast<uint64_t>(length) > physical_limit - physical ||
         context.dmap_base > std::numeric_limits<uint64_t>::max() - physical)
         return false;
