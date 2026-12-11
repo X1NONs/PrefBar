@@ -73,6 +73,47 @@ Executable make_executable(uint64_t slot, uint32_t kind) {
     return result;
 }
 
+void test_entry_patch_encoding() {
+    constexpr uint64_t trampoline = 0x0123456789ABCDEFULL;
+    const auto patch = bc::make_entry_patch(trampoline);
+    check(patch.size() == 13, "entry patch is exactly thirteen bytes");
+    check(patch[0] == 0x49 && patch[1] == 0xBB,
+          "entry patch starts with movabs r11");
+    uint64_t encoded = 0;
+    std::memcpy(&encoded, patch.data() + 2, sizeof(encoded));
+    check(encoded == trampoline, "entry patch embeds the full trampoline address");
+    check(patch[10] == 0x41 && patch[11] == 0xFF && patch[12] == 0xE3,
+          "entry patch ends with jmp r11, not a memory-indirect jump");
+}
+
+void test_entry_patch_execution() {
+    constexpr size_t mapping_size = 0x1000;
+    void* memory = mmap(nullptr, mapping_size,
+                        PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) {
+        check(false, "entry patch executable mapping succeeds");
+        return;
+    }
+
+    auto* target = static_cast<uint8_t*>(memory) + 0x100;
+    auto* trampoline = static_cast<uint8_t*>(memory) + 0x200;
+    const uint8_t return_42[] = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+    std::memcpy(trampoline, return_42, sizeof(return_42));
+
+    const auto patch =
+        bc::make_entry_patch(reinterpret_cast<uint64_t>(trampoline));
+    std::memcpy(target, patch.data(), patch.size());
+    __builtin___clear_cache(reinterpret_cast<char*>(memory),
+                            reinterpret_cast<char*>(memory) + mapping_size);
+
+    using EntryFn = int (*)();
+    const int result = reinterpret_cast<EntryFn>(target)();
+    check(result == 42, "register-indirect entry patch reaches the trampoline");
+
+    munmap(memory, mapping_size);
+}
+
 void test_variants() {
     const uint64_t addresses[] = {0x12345000, 0x22345000, 0x32345000};
     const uint32_t sizes[] = {256, 512, 1024};
@@ -195,6 +236,8 @@ int main() {
     std::puts("BC trampoline host test skipped: requires x86-64");
     return 0;
 #else
+    test_entry_patch_encoding();
+    test_entry_patch_execution();
     test_variants();
     test_bounds_and_nulls();
     test_busy_slot_is_not_overwritten();
