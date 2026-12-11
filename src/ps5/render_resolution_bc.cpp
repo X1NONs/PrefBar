@@ -66,6 +66,19 @@ constexpr HookTarget kTargets[] = {
      "render.bc.hook.submit", "render.bc.hook_fail.submit"},
 };
 
+struct HookFailure {
+    const char* stage = "unknown";
+    uint64_t address = 0;
+    uint64_t detail = 0;
+    uint32_t hook_len = 0;
+    uint32_t flags = 0;
+    int saved_errno = 0;
+    int tramp_prot = -1;
+    int fn_prot = -1;
+    int slot_prot = -1;
+    uint8_t prologue[16]{};
+};
+
 struct Hook {
     uint64_t fn = 0;
     uint64_t tramp = 0;
@@ -272,13 +285,28 @@ uint64_t alloc_data(size_t bytes) {
 }
 
 bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
-                  Hook* hook) {
-    if (!hook || fn == 0 || (fn & 0xFFFULL) > 0xFF2ULL)
-        return false; // the 14-byte entry patch must stay inside one page
-
+                  Hook* hook, HookFailure* failure) {
     uint8_t prologue[32]{};
-    if (!prefbar::dmap::read(ctx, fn, prologue, sizeof(prologue)))
+    auto fail = [&](const char* stage, uint64_t address, uint64_t detail,
+                    uint32_t length = 0, uint32_t flags = 0) {
+        if (failure) {
+            *failure = HookFailure{};
+            failure->stage = stage;
+            failure->address = address;
+            failure->detail = detail;
+            failure->hook_len = length;
+            failure->flags = flags;
+            std::memcpy(failure->prologue, prologue,
+                        sizeof(failure->prologue));
+        }
         return false;
+    };
+
+    if (!hook || fn == 0 || (fn & 0xFFFULL) > 0xFF2ULL)
+        return fail("invalid-target", fn, 0); // keep the 14-byte patch in-page
+
+    if (!prefbar::dmap::read(ctx, fn, prologue, sizeof(prologue)))
+        return fail("prologue-read", fn, 0);
 
     uint32_t hook_len = 0;
     while (hook_len < kHookMin) {
@@ -286,18 +314,20 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
         const uint32_t length = hde64_disasm(prologue + hook_len, &decoded);
         if (length == 0 || (decoded.flags & F_ERROR) ||
             hook_len + length > sizeof(prologue))
-            return false;
+            return fail("prologue-decode", fn + hook_len, decoded.flags,
+                        hook_len, decoded.flags);
 
         /* We replay these instructions at a different address. Reject relative
          * branches and RIP-relative memory operands until a relocator exists. */
         const bool rip_relative =
             (decoded.flags & F_MODRM) && decoded.modrm_mod == 0 &&
             decoded.modrm_rm == 5 && !decoded.p_67;
-        if ((decoded.flags & F_RELATIVE) || rip_relative) {
-            prefbar_debug_event(2, "render.bc.prologue.unsupported",
-                                "entry prologue needs relocation; refusing hook");
-            return false;
-        }
+        if (decoded.flags & F_RELATIVE)
+            return fail("relative-prologue", fn + hook_len, decoded.flags,
+                        hook_len, decoded.flags);
+        if (rip_relative)
+            return fail("rip-relative-prologue", fn + hook_len,
+                        decoded.modrm, hook_len, decoded.flags);
         hook_len += length;
     }
 
@@ -311,14 +341,19 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
 
     const uint64_t tramp = alloc_text(192 + hook_len);
     const uint64_t slot = alloc_data(sizeof(CaptureSlot));
-    if (!tramp || !slot)
+    if (!tramp || !slot) {
+        fail("allocation", fn, (tramp == 0 ? 1ULL : 0ULL) |
+                                (slot == 0 ? 2ULL : 0ULL), hook_len);
         return allocation_failed();
+    }
 
     const uint64_t tramp_page = tramp & ~0xFFFULL;
     const uint64_t fn_page = fn & ~0xFFFULL;
     const uint64_t slot_page = slot & ~0xFFFULL;
-    if (slot_page == tramp_page || slot_page == fn_page)
+    if (slot_page == tramp_page || slot_page == fn_page) {
+        fail("slot-page-alias", slot, fn_page, hook_len);
         return allocation_failed();
+    }
 
     const int tramp_prot = kernel_get_vmem_protection(
         ctx.pid, static_cast<intptr_t>(tramp_page), 0x1000);
@@ -329,27 +364,54 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
     if (tramp_prot < 0 || fn_prot < 0 || slot_prot < 0 ||
         (tramp_prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC) ||
         (fn_prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC) ||
-        (slot_prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE))
+        (slot_prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE)) {
+        fail("page-protection", fn_page, 0, hook_len);
+        if (failure) {
+            failure->tramp_prot = tramp_prot;
+            failure->fn_prot = fn_prot;
+            failure->slot_prot = slot_prot;
+        }
         return allocation_failed();
-    if (tramp_page == fn_page && tramp_prot != fn_prot)
+    }
+    if (tramp_page == fn_page && tramp_prot != fn_prot) {
+        fail("shared-page-protection", fn_page, 0, hook_len);
+        if (failure) {
+            failure->tramp_prot = tramp_prot;
+            failure->fn_prot = fn_prot;
+            failure->slot_prot = slot_prot;
+        }
         return allocation_failed();
+    }
 
     const std::vector<uint8_t> code = prefbar::bc_trampoline::build(
         prologue, hook_len, slot, fn + hook_len, kind);
-    if (code.size() > 192 + hook_len)
+    if (code.size() > 192 + hook_len) {
+        fail("trampoline-size", tramp, code.size(), hook_len);
         return allocation_failed();
+    }
 
     const int rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
     bool tramp_writable = false;
     bool fn_writable = false;
-    if (kernel_mprotect(ctx.pid, static_cast<intptr_t>(tramp_page), 0x1000,
-                        rwx) != 0)
+    const int tramp_mprotect_rc = kernel_mprotect(
+        ctx.pid, static_cast<intptr_t>(tramp_page), 0x1000, rwx);
+    if (tramp_mprotect_rc != 0) {
+        fail("mprotect-trampoline", tramp_page,
+             static_cast<uint64_t>(static_cast<int64_t>(tramp_mprotect_rc)),
+             hook_len);
+        if (failure) failure->saved_errno = errno;
         return allocation_failed();
+    }
     tramp_writable = true;
 
     if (fn_page != tramp_page) {
-        if (kernel_mprotect(ctx.pid, static_cast<intptr_t>(fn_page), 0x1000,
-                            rwx) != 0) {
+        const int fn_mprotect_rc = kernel_mprotect(
+            ctx.pid, static_cast<intptr_t>(fn_page), 0x1000, rwx);
+        if (fn_mprotect_rc != 0) {
+            fail("mprotect-target", fn_page,
+                 static_cast<uint64_t>(static_cast<int64_t>(fn_mprotect_rc)),
+                 hook_len);
+            if (failure) failure->saved_errno = errno;
             (void)kernel_mprotect(ctx.pid, static_cast<intptr_t>(tramp_page),
                                   0x1000, tramp_prot);
             return allocation_failed();
@@ -358,18 +420,43 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
     fn_writable = true;
 
     const CaptureSlot empty_slot{};
+    const char* write_failure_stage = nullptr;
+    uint64_t write_failure_address = 0;
     bool written = prefbar::dmap::write(ctx, slot, &empty_slot,
-                                        sizeof(empty_slot)) &&
-                   prefbar::dmap::write(ctx, tramp, code.data(), code.size());
+                                        sizeof(empty_slot));
+    if (!written) {
+        write_failure_stage = "slot-write";
+        write_failure_address = slot;
+    }
+    if (written && !prefbar::dmap::write(ctx, tramp, code.data(), code.size())) {
+        written = false;
+        write_failure_stage = "trampoline-write";
+        write_failure_address = tramp;
+    }
     if (written) {
         CaptureSlot verify_slot{};
         std::vector<uint8_t> verify_code(code.size());
-        written = prefbar::dmap::read(ctx, slot, &verify_slot,
-                                      sizeof(verify_slot)) &&
-                  std::memcmp(&verify_slot, &empty_slot, sizeof(empty_slot)) == 0 &&
-                  prefbar::dmap::read(ctx, tramp, verify_code.data(),
-                                      verify_code.size()) &&
-                  std::memcmp(verify_code.data(), code.data(), code.size()) == 0;
+        if (!prefbar::dmap::read(ctx, slot, &verify_slot,
+                                 sizeof(verify_slot))) {
+            written = false;
+            write_failure_stage = "slot-readback";
+            write_failure_address = slot;
+        } else if (std::memcmp(&verify_slot, &empty_slot,
+                               sizeof(empty_slot)) != 0) {
+            written = false;
+            write_failure_stage = "slot-compare";
+            write_failure_address = slot;
+        } else if (!prefbar::dmap::read(ctx, tramp, verify_code.data(),
+                                        verify_code.size())) {
+            written = false;
+            write_failure_stage = "trampoline-readback";
+            write_failure_address = tramp;
+        } else if (std::memcmp(verify_code.data(), code.data(),
+                               code.size()) != 0) {
+            written = false;
+            write_failure_stage = "trampoline-compare";
+            write_failure_address = tramp;
+        }
     }
 
     uint8_t patch[14] = {0xFF, 0x25, 0, 0, 0, 0};
@@ -378,12 +465,22 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
     if (written) {
         patch_attempted = true;
         written = prefbar::dmap::write(ctx, fn, patch, sizeof(patch));
+        if (!written) {
+            write_failure_stage = "entry-patch-write";
+            write_failure_address = fn;
+        }
     }
     if (written) {
         uint8_t verify_patch[sizeof(patch)]{};
-        written = prefbar::dmap::read(ctx, fn, verify_patch,
-                                      sizeof(verify_patch)) &&
-                  std::memcmp(verify_patch, patch, sizeof(patch)) == 0;
+        if (!prefbar::dmap::read(ctx, fn, verify_patch, sizeof(patch))) {
+            written = false;
+            write_failure_stage = "entry-patch-readback";
+            write_failure_address = fn;
+        } else if (std::memcmp(verify_patch, patch, sizeof(patch)) != 0) {
+            written = false;
+            write_failure_stage = "entry-patch-compare";
+            write_failure_address = fn;
+        }
     }
     if (!written && patch_attempted)
         (void)prefbar::dmap::write(ctx, fn, prologue, sizeof(patch));
@@ -399,8 +496,11 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
         prefbar_debug_event(2, "render.bc.protect.tramp_restore",
                             "failed to restore trampoline page protection");
 
-    if (!written)
+    if (!written) {
+        fail(write_failure_stage ? write_failure_stage : "unknown-write-failure",
+             write_failure_address, 0, hook_len);
         return allocation_failed();
+    }
 
     hook->fn = fn;
     hook->tramp = tramp;
@@ -464,7 +564,9 @@ bool setup_hooks(prefbar::dmap::Context& ctx) {
             continue;
 
         Hook hook{};
-        if (install_hook(ctx, static_cast<uint64_t>(fn), target.kind, &hook)) {
+        HookFailure failure{};
+        if (install_hook(ctx, static_cast<uint64_t>(fn), target.kind, &hook,
+                         &failure)) {
             for (Hook& existing : g_state.hooks)
                 existing = Hook{};
             g_state.hooks[0] = hook;
@@ -478,9 +580,24 @@ bool setup_hooks(prefbar::dmap::Context& ctx) {
                 static_cast<unsigned>(hook.hook_len));
             break;
         }
-        prefbar_debug_event(2, target.failed_key,
-                            "GNM hook %s rejected or installation failed",
-                            target.nid);
+        prefbar_debug_event(
+            2, target.failed_key,
+            "GNM hook %s failed stage=%s addr=0x%llx detail=0x%llx "
+            "len=%u flags=0x%x errno=%d prot=%d/%d/%d "
+            "bytes=%02x%02x%02x%02x%02x%02x%02x%02x"
+            "%02x%02x%02x%02x%02x%02x%02x%02x",
+            target.nid, failure.stage,
+            static_cast<unsigned long long>(failure.address),
+            static_cast<unsigned long long>(failure.detail),
+            static_cast<unsigned>(failure.hook_len),
+            static_cast<unsigned>(failure.flags), failure.saved_errno,
+            failure.tramp_prot, failure.fn_prot, failure.slot_prot,
+            failure.prologue[0], failure.prologue[1], failure.prologue[2],
+            failure.prologue[3], failure.prologue[4], failure.prologue[5],
+            failure.prologue[6], failure.prologue[7], failure.prologue[8],
+            failure.prologue[9], failure.prologue[10], failure.prologue[11],
+            failure.prologue[12], failure.prologue[13], failure.prologue[14],
+            failure.prologue[15]);
     }
 
     if (installed == 0)
