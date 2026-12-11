@@ -7,7 +7,8 @@ the game's **internal** render extent, not the HDMI output mode.
 
 The PS5-native path already exists and works. This work adds:
 
-- `OUTPUT` (RES): display/output mode. Done.
+- `OUTPUT` (RES): display/output mode. Pending — the current reader returns
+  framebuffer values, not an active HDMI mode.
 - PS4 BC `RENDER`: GNM submission observation + PM4 parsing. Hook install is the current blocker.
 
 ## 2. What is implemented

@@ -601,7 +601,7 @@ bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
                                 "BC render candidate: %ux%u (draws=%u)",
                                 static_cast<unsigned>(best_w),
                                 static_cast<unsigned>(best_h),
-                                static_cast<unsigned>(best_draws));
+                                static_cast<unsigned>(result.draws));
         }
         g_state.pick_w = best_w;
         g_state.pick_h = best_h;
