@@ -27,24 +27,39 @@ The PS5-native path already exists and works. This work adds:
 Local test payloads for hardware runs (not committed): `RenderTest_1..4.elf`.
 Latest: `RenderTest_4.elf` sha256 `410defd16484c3cae7ee4a61a0ec3810cf5e4c78c6e92b1fe34b98f5e00b5c79`
 
-## 3. Current hardware result
+## 3. Latest supplied hardware result (before the follow-up fix)
 
-From `RenderTest_4` on a PS4 BC title (`CUSA00093`):
+The latest supplied log is from a PS4 BC title (`CUSA00093`):
 
 ```text
-[   21.042] INFO render.bc.setup  GNM handle=53
-[   21.043] WARN render.bc.alloc  GNM module has no usable text tail
-[   21.044] TRC  render.bc.idle   GNM present, hook not installed
+[    5.156] INFO game.detected    game detected (pid 841, title CUSA00093)
+[    6.020] INFO render.bc.gnm.handle GNM handle=53
+[    6.024] TRC  render.bc.rtld   runtime sections: image=2 GNM=2
+[    6.026] INFO render.bc.alloc.process_image using runtime image text/data tails
+[    6.027] TRC  render.bc.resolve.flip_workload Ga6r7H6Y0RI -> 0x8005451a0
+[    6.031] WARN render.bc.hook_fail.flip_workload ... stage=page-protection ... prot=5/4/3
 ...
-[   51.072] TRC  render.bc.idle   GNM present, hook not installed
+[    6.042] WARN render.bc.hook.none no supported GNM submit entry point installed
 ```
 
-So:
+This narrows the blocker substantially:
 
-- BC process detection works.
-- `libSceGnmDriver` is found (`handle=53`).
-- Hook install fails during **module text/cave allocation**, before any PM4 logic runs.
-- No `render.bc.hook`, `render.bc.capture`, or `render.bc.pick` lines.
+- BC process detection and GNM discovery work.
+- Runtime section discovery succeeds for both the process image and GNM module.
+- The process-image section-tail allocator finds candidate text/data space.
+- All four GNM NIDs resolve.
+- Hook installation stops at the protection preflight. The reported tuple is
+  `trampoline=5`, `target=4`, `slot=3`: RX, execute-only, and RW respectively
+  (`PROT_READ=1`, `PROT_WRITE=2`, `PROT_EXEC=4`).
+- The old preflight incorrectly required the target function page to be readable
+  as well as executable. The actual target mapping is execute-only, so all four
+  hooks were rejected before `kernel_mprotect`, patching, or PM4 scanning.
+- There is no hook-install success, DCB capture, or render candidate in this run.
+
+A follow-up source change now accepts an execute-only target page while still
+requiring an executable trampoline and a readable/writable capture slot. This
+log predates that change; a new console run is required to see whether the
+subsequent `kernel_mprotect` and patch stages succeed.
 
 ## 4. Important discovery: debug-log cooldown hides diagnostics
 
@@ -349,3 +364,26 @@ verification on the target console:
    command buffers, including games with unusual render passes.
 
 No `RENDER` value should be treated as hardware-validated until those checks pass.
+
+
+## 13. Follow-up fixes from the latest hardware log
+
+The latest log showed that the resolved GNM entry pages can be execute-only.
+The target-page preflight has therefore been relaxed from requiring
+`PROT_READ | PROT_EXEC` to requiring `PROT_EXEC` only. This is appropriate for
+the current implementation because code bytes are read/written through the
+kernel DMAP path; the target page is temporarily changed to RWX through
+`kernel_mprotect` before the patch and restored to its original protection.
+The result of that protection change still needs to be observed on hardware.
+
+The trampoline's short-branch targets are now emitted as labels and patched
+from their actual byte offsets instead of relying on hand-counted displacement
+constants. In particular, the busy-slot path now branches directly to register
+cleanup without reaching the generation increment or lock release. Host tests
+cover all four argument layouts, count clamping, zero count, each null argument
+path, and a busy slot.
+
+The exact generated trampoline was compiled and executed on an x86-64 host with
+`-Wall -Wextra -Werror` under both AddressSanitizer/UBSan and an optimized
+`-O2 -DNDEBUG` build; both test runs passed. This is targeted host validation,
+not a PS5 Payload SDK build or hardware validation.
