@@ -14,8 +14,10 @@
  * failures are appended to <DATA_DIR>/debug.log and, depending on
  * "debug_notify" in prefbar.conf, shown as system toasts (see Docs/HOW_IT_WORKS.md).
  *
- * What it deliberately does NOT do
- *   - no kernel memory access and no game-process memory writes
+ * Memory access policy
+ *   - no game-process memory writes, injection, or patching
+ *   - optional RENDER telemetry reads only the AGC context-register shadow
+ *     through a guarded, read-only DMAP path when explicitly enabled
  *   - no direct manipulation of ShellUI UI objects; the renderer owns UI updates
  *
  * Provenance (all GPL-3.0, so this file is GPL-3.0-or-later)
@@ -66,6 +68,8 @@
 #if defined(PREFBAR_EMBED) && !defined(PREFBAR_SIM)
 /* Published by the C++ controller after its game-process stability gate. */
 extern int prefbar_game_process_ready(void);
+extern int prefbar_game_process_pid(void);
+extern int prefbar_render_resolution_sample(int pid, uint16_t *width, uint16_t *height);
 extern uint64_t prefbar_game_session_generation(void);
 #endif
 
@@ -379,6 +383,7 @@ static int migration_config_key_index(const char *line)
         "show_power",
         "show_cpu_clock",
         "show_gpu_clock",
+        "show_render_resolution",
         "gpu_temp_label",
         "warning_notifications"
     };
@@ -664,6 +669,8 @@ static void migrate_config_options(void)
         !read_config_value("show_cpu_clock", value, sizeof(value));
     const int add_show_gpu_clock =
         !read_config_value("show_gpu_clock", value, sizeof(value));
+    const int add_show_render_resolution =
+        !read_config_value("show_render_resolution", value, sizeof(value));
     const int add_gpu_temp_label =
         !read_config_value("gpu_temp_label", value, sizeof(value));
     const int add_warning_notifications =
@@ -674,7 +681,7 @@ static void migrate_config_options(void)
         !add_show_1percent_low && !add_show_cpu_usage && !add_show_cpu_temp &&
         !add_show_gpu_temp && !add_show_ram && !add_show_vram &&
         !add_show_power && !add_show_cpu_clock && !add_show_gpu_clock &&
-        !add_gpu_temp_label)
+        !add_show_render_resolution && !add_gpu_temp_label)
     {
         update_config_header();
         return;
@@ -705,7 +712,8 @@ static void migrate_config_options(void)
 
     if (add_show_frametime || add_show_1percent_low || add_show_cpu_usage ||
         add_show_cpu_temp || add_show_gpu_temp || add_show_ram || add_show_vram ||
-        add_show_power || add_show_cpu_clock || add_show_gpu_clock || add_gpu_temp_label)
+        add_show_power || add_show_cpu_clock || add_show_gpu_clock ||
+        add_show_render_resolution || add_gpu_temp_label)
     {
         (void)fputs("\n[telemetry]\n", f);
         if (add_show_frametime)
@@ -728,6 +736,8 @@ static void migrate_config_options(void)
             (void)fputs("show_cpu_clock=1\n", f);
         if (add_show_gpu_clock)
             (void)fputs("show_gpu_clock=1\n", f);
+        if (add_show_render_resolution)
+            (void)fputs("show_render_resolution=0\n", f);
         if (add_gpu_temp_label)
             (void)fputs("gpu_temp_label=gpu\n", f);
     }
@@ -782,7 +792,8 @@ static void ensure_default_config_file(void)
         "show_fan_duty=1\n"
         "show_ram=1\n"
         "show_vram=1\n"
-        "show_power=1\n\n"
+        "show_power=1\n"
+        "show_render_resolution=0\n\n"
         "[input]\n"
         "touchpad_toggle=1\n\n"
         "[diagnostics]\n"
@@ -2002,6 +2013,15 @@ static void format_cores(const sensors_t *s, char *buf, size_t n)
     }
 }
 
+typedef struct
+{
+    int available;
+    uint16_t width;
+    uint16_t height;
+} render_resolution_state_t;
+
+static render_resolution_state_t g_render_resolution;
+
 static void format_kv(const report_t *r, const sensors_t *s, char *buf, size_t n)
 {
     buf[0] = 0;
@@ -2037,6 +2057,10 @@ static void format_kv(const report_t *r, const sensors_t *s, char *buf, size_t n
     if (s->have_vram)
         app(buf, n, "vram_used_mb=%d\nvram_total_mb=%d\nvram_pct=%.1f\n",
             s->vram_used_mb, s->vram_total_mb, s->vram_pct);
+    if (g_render_resolution.available)
+        app(buf, n, "render_resolution=%ux%u\nrender_width=%u\nrender_height=%u\n",
+            (unsigned)g_render_resolution.width, (unsigned)g_render_resolution.height,
+            (unsigned)g_render_resolution.width, (unsigned)g_render_resolution.height);
 }
 
 static void write_file_atomic(const char *name, const char *text)
@@ -2069,7 +2093,7 @@ typedef struct
     int show_cpu_usage, show_cpu_temp, show_cpu_clock;
     int show_gpu_temp, show_gpu_clock, show_fan_duty;
     int gpu_temp_label_soc;
-    int show_ram, show_vram, show_power;
+    int show_ram, show_vram, show_power, show_render_resolution;
     int overlay_horizontal, overlay_horizontal_spacing, overlay_horizontal_align;
     int overlay_format;
     int touchpad_toggle;
@@ -2198,6 +2222,13 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
         snprintf(row, sizeof row, r->idle ? "1%%L --" : "1%%L %.1f", r->low1_fps);
         append_overlay_row(rows, &n, row);
     }
+    if (cfg->show_render_resolution && g_render_resolution.available)
+    {
+        snprintf(row, sizeof row, "RENDER %ux%u",
+                 (unsigned)g_render_resolution.width,
+                 (unsigned)g_render_resolution.height);
+        append_overlay_row(rows, &n, row);
+    }
 
     /* Every sensor is appended separately. Disabled or unavailable metrics
      * do not consume a row, so both layouts naturally stay compact. */
@@ -2260,6 +2291,13 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
             append_compact_value(values, sizeof values, r->idle ? "1%%L --" : "1%%L %.1f", r->low1_fps);
         if (values[0])
             append_overlay_row(rows, &n, values);
+        if (cfg->show_render_resolution && g_render_resolution.available)
+        {
+            snprintf(row, sizeof row, "RENDER %ux%u",
+                     (unsigned)g_render_resolution.width,
+                     (unsigned)g_render_resolution.height);
+            append_overlay_row(rows, &n, row);
+        }
 
         values[0] = '\0';
         if (cfg->sensors && cfg->show_cpu_usage && s->have_cpu)
@@ -2625,6 +2663,7 @@ static void config_defaults(config_t *c)
     c->show_ram = 1;
     c->show_vram = 1;
     c->show_power = 1;
+    c->show_render_resolution = 0;
     c->overlay_horizontal = 0;
     c->overlay_horizontal_spacing = PREFBAR_HORIZONTAL_SPACING_MEDIUM;
     c->overlay_horizontal_align = PREFBAR_HORIZONTAL_ALIGN_CENTER;
@@ -2719,6 +2758,7 @@ static void config_apply_value(config_t *c, const char *key, const char *value)
     CONFIG_INT("show_ram", show_ram, 1, 0, 1)
     CONFIG_INT("show_vram", show_vram, 1, 0, 1)
     CONFIG_INT("show_power", show_power, 1, 0, 1)
+    CONFIG_INT("show_render_resolution", show_render_resolution, 0, 0, 1)
     CONFIG_INT("overlay_horizontal", overlay_horizontal, 0, 0, 1)
     if (strcmp(key, "overlay_format") == 0)
     {
@@ -3076,6 +3116,39 @@ static int prefbar_run(int install_signals, int lock)
             report_t r = stats_report(&st, last_count, t);
             if (cfg.sensors)
                 sensors_read(&sens, &cpuu, t);
+
+            /* RENDER is opt-in. The controller publishes only a game PID that
+             * passed its existing stability gate; the probe does not scan for
+             * or select an arbitrary process itself. */
+            {
+                const int was_available = g_render_resolution.available;
+                const uint16_t old_width = g_render_resolution.width;
+                const uint16_t old_height = g_render_resolution.height;
+                memset(&g_render_resolution, 0, sizeof(g_render_resolution));
+#if defined(PREFBAR_EMBED) && !defined(PREFBAR_SIM)
+                if (cfg.show_render_resolution && game_active)
+                {
+                    const int render_pid = prefbar_game_process_pid();
+                    uint16_t render_width = 0;
+                    uint16_t render_height = 0;
+                    if (render_pid > 0 &&
+                        prefbar_render_resolution_sample(render_pid,
+                                                         &render_width,
+                                                         &render_height))
+                    {
+                        g_render_resolution.available = 1;
+                        g_render_resolution.width = render_width;
+                        g_render_resolution.height = render_height;
+                        if (!was_available || old_width != render_width ||
+                            old_height != render_height)
+                            dbg_event(DBG_INFO, "render.pick",
+                                      "dominant internal render extent: %ux%u",
+                                      (unsigned)render_width,
+                                      (unsigned)render_height);
+                    }
+                }
+#endif
+            }
             reports++;
 
             if ((!r.idle) != fps_active)
@@ -3168,6 +3241,10 @@ static int prefbar_run(int install_signals, int lock)
                 app(txt, sizeof txt, "%s\n", l2);
             if (l3[0])
                 app(txt, sizeof txt, "%s\n", l3);
+            if (g_render_resolution.available)
+                app(txt, sizeof txt, "RENDER %ux%u\n",
+                    (unsigned)g_render_resolution.width,
+                    (unsigned)g_render_resolution.height);
             if (dce_error_reported)
                 app(txt, sizeof txt,
                     "PrefBar: cannot read /dev/dce during an active game\n");

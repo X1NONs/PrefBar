@@ -35,7 +35,7 @@ Host tests are optional and do not produce a PS5 payload:
 make test
 ```
 
-The test sources are under `scripts/tests/`; test executables are created under `build-host/`. The seven host tests cover wire-format validation, diagnostics/configuration, telemetry-pool behavior, adaptive DCE counter selection, touchpad input, ShellUI hook-protocol handling, and crash-strike tracking. They do not compile or exercise the PS5-only Web Control Center backend; that still needs a PS5 SDK build and testing against the server on a console.
+The test sources are under `scripts/tests/`; test executables are created under `build-host/`. The eight host tests cover wire-format validation, diagnostics/configuration, telemetry-pool behavior, adaptive DCE counter selection, touchpad input, ShellUI hook-protocol handling, RENDER register decoding and scene-tracker behavior, and crash-strike tracking. They do not compile or exercise the PS5-only Web Control Center backend; that still needs a PS5 SDK build and testing against the server on a console.
 
 ## Runtime architecture
 
@@ -78,11 +78,11 @@ The controller waits for stable process observations before starting the rendere
 
 `src/ps5/telemetry/prefbar_telemetry.c` runs as a thread inside the controller payload. It samples the display flip counter through `/dev/dce` when a game process is ready, maintains frame statistics, queries optional system telemetry APIs, writes status/diagnostic files, and sends overlay rows to the renderer.
 
-The telemetry worker does not read or write game-process memory. The DCE counter is used as the source for frame statistics and is normally read from the 64-bit field at offset 0x08 of the DCE reply. On older firmware, that field may remain unchanged even when the ioctl succeeds; while it has not advanced in the current game, the worker looks for another field that rises at a steady, plausible frame rate (10 to 250 per second, within 12 FPS across two half-second windows). The fallback is dropped after three windows without movement, and offset 0x08 takes priority again as soon as it advances. Common FPS for PS5 reported a counter at offset 0x10 on firmware 4.51; this adaptive fallback addresses the older-firmware reports in issue #17. Field changes are logged as `dce.counter` in `debug.log`. Sensor APIs are optional/weakly linked, so a metric can be unavailable on a particular firmware or runtime environment.
+The telemetry worker does not write game-process memory. The optional RENDER metric is disabled by default; when enabled, it performs read-only DMAP reads of the AGC context-register shadow for the stable game PID published by the controller. It does not inject code, issue ioctls to the game, or modify game memory. The DCE counter is used as the source for frame statistics and is normally read from the 64-bit field at offset 0x08 of the DCE reply. On older firmware, that field may remain unchanged even when the ioctl succeeds; while it has not advanced in the current game, the worker looks for another field that rises at a steady, plausible frame rate (10 to 250 per second, within 12 FPS across two half-second windows). The fallback is dropped after three windows without movement, and offset 0x08 takes priority again as soon as it advances. Common FPS for PS5 reported a counter at offset 0x10 on firmware 4.51; this adaptive fallback addresses the older-firmware reports in issue #17. Field changes are logged as `dce.counter` in `debug.log`. Sensor APIs are optional/weakly linked, so a metric can be unavailable on a particular firmware or runtime environment.
 
 Disabled or unavailable metrics are compacted, so later enabled metrics move into the next available row instead of leaving blank gaps. Each FPS, frametime, 1% low, CPU usage, CPU temperature, CPU clock, GPU temperature (SoC sensor 0), GPU clock, fan duty, RAM, VRAM, and power metric has its own switch. This compacted sequence is shared by vertical and horizontal layouts. When all metrics are disabled or unavailable, PrefBar sends an empty row to clear previously displayed text.
 
-The current overlay can show twelve independently selectable metrics:
+The current overlay can show thirteen independently selectable metrics (RENDER is experimental and disabled by default):
 
 - FPS, average frametime, and 1% low.
 - CPU utilization, CPU temperature, and CPU clock.
@@ -90,6 +90,7 @@ The current overlay can show twelve independently selectable metrics:
 - Fan duty as a percentage.
 - RAM and VRAM readings.
 - SoC APU power consumption in watts when the kernel API is available.
+- RENDER: the dominant internal 3D scene extent inferred from viewport, scissor, and depth-target registers.
 
 PrefBar displays this reading as **GPU temperature** by default because that is the familiar, user-friendly label used by existing overlays and tools. The value is obtained from `sceKernelGetSocSensorTemperature(0, ...)`. The API name identifies a SoC sensor, but the PrefBar team has not independently verified the exact physical sensor location or confirmed that it represents the GPU die, edge, or hotspot. We therefore document both facts separately: **GPU temperature** is the default display label; **SoC sensor 0** is the verified API source. The label is configurable without changing the sampled value: set `gpu_temp_label=soc` to restore the previous SoC wording. The key/value status file exports both `gpu_temp_c` (user-facing name) and `soc_temp_c` (source-oriented name); both contain the same sensor reading, not two separate measurements.
 
@@ -97,11 +98,13 @@ The PWR metric uses the optional sceKernelGetSocPowerConsumption kernel API. Its
 
 **Fan duty is not fan RPM.** The currently used fan API reports a Q10 duty value, converted to a percentage. The project does not claim that this API supplies tachometer RPM.
 
-The telemetry worker writes human-readable `status.txt` and key/value `status.kv` files under `/data/prefbar`. It also appends debug events to `debug.log`; optional diagnostic captures are written to `diag.txt`.
+When RENDER is enabled, the worker takes 24 samples about 4 ms apart once per second, collects candidates in a 3-second window, and applies a 10-second hysteresis period before accepting a smaller scene extent. The selected value is the dominant depth-matched scene extent over that window, not a per-frame reading. A cached video-out mode supplies the aspect-ratio and upper-bound filter; if that mode cannot be read, the selector falls back to 16:9 without an output-size cap. The current context-shadow address/register layout is verified by the reference project on firmware 10.40 only. Other firmware versions are unverified and the metric is omitted when the memory mapping or register validation fails. PS5-native titles are expected; PS4 backward-compatible titles use a different graphics path and are not currently supported.
+
+The telemetry worker writes human-readable `status.txt` and key/value `status.kv` files under `/data/prefbar`. When available, `status.kv` includes `render_resolution`, `render_width`, and `render_height`. It also appends debug events to `debug.log`; optional diagnostic captures are written to `diag.txt`.
 
 ### 3. Telemetry and control protocol
 
-`include/prefbar/telemetry_wire.h` defines the C-compatible version-5 telemetry packet shared by the C telemetry worker and C++ renderer. The packet carries up to fourteen compacted text rows, font size, corner/position, text color, overlay visibility, text-shadow state, touchpad-toggle state, and horizontal layout. Horizontal spacing and alignment are encoded in the packet flags. The capacity accommodates twelve independent metrics plus two optional diagnostic rows.
+`include/prefbar/telemetry_wire.h` defines the C-compatible version-6 telemetry packet shared by the C telemetry worker and C++ renderer. The packet carries up to fifteen compacted text rows, font size, corner/position, text color, overlay visibility, text-shadow state, touchpad-toggle state, and horizontal layout. Horizontal spacing and alignment are encoded in the packet flags. The capacity accommodates thirteen independent metrics plus two optional diagnostic rows.
 
 The controller sends telemetry to the renderer over UDP loopback on port `39028`. The renderer sends overlay-toggle events back to the controller over UDP loopback on port `39029`. These messages are local to the console; they are not sent over the network interface.
 

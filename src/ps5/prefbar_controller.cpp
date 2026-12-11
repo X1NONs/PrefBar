@@ -48,6 +48,7 @@ constexpr useconds_t kPollIntervalUs = 50'000;
 
 /* Read by the embedded telemetry thread before it touches /dev/dce. */
 std::atomic<int> g_game_process_ready{0};
+std::atomic<int> g_game_process_pid{-1};
 std::atomic<std::uint64_t> g_game_session_generation{0};
 
 std::uint64_t monotonic_us() noexcept {
@@ -281,6 +282,8 @@ void write_startup_record(
         const bool game_ready =
             stable_game_pid > 0 && stable_game_samples >= kGameStableSamples;
         g_game_process_ready.store(game_ready ? 1 : 0, std::memory_order_relaxed);
+        g_game_process_pid.store(game_ready ? static_cast<int>(stable_game_pid) : -1,
+                                 std::memory_order_relaxed);
 
         const std::uint64_t now = monotonic_us();
 
@@ -366,6 +369,10 @@ void write_startup_record(
 
 extern "C" int prefbar_game_process_ready(void) noexcept {
     return g_game_process_ready.load(std::memory_order_relaxed);
+}
+
+extern "C" int prefbar_game_process_pid(void) noexcept {
+    return g_game_process_pid.load(std::memory_order_relaxed);
 }
 
 extern "C" std::uint64_t prefbar_game_session_generation(void) noexcept {

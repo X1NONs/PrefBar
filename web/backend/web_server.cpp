@@ -133,6 +133,7 @@ constexpr ConfigRule kConfigRules[] = {
     {"show_ram", ValueKind::Boolean, 0, 1, nullptr},
     {"show_vram", ValueKind::Boolean, 0, 1, nullptr},
     {"show_power", ValueKind::Boolean, 0, 1, nullptr},
+    {"show_render_resolution", ValueKind::Boolean, 0, 1, nullptr},
 
     {"touchpad_toggle", ValueKind::Boolean, 0, 1, nullptr},
     {"diag", ValueKind::Boolean, 0, 1, nullptr},

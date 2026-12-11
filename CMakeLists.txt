@@ -103,6 +103,7 @@ if(PREFBAR_BUILD_PS5)
         src/ps5/prefbar_controller.cpp
         src/ps5/firmware.cpp
         src/ps5/game_process.cpp
+        src/ps5/render_resolution.cpp
         src/ps5/shellui_injector.cpp
         src/ps5/shellui_hook_controller.cpp
         src/ps5/stable_shellui_injector.cpp
@@ -208,6 +209,12 @@ else()
         target_include_directories(prefbar_hook_protocol_tests PRIVATE include)
         target_compile_options(prefbar_hook_protocol_tests PRIVATE -Wall -Wextra -UNDEBUG)
         add_test(NAME prefbar_hook_protocol_tests COMMAND prefbar_hook_protocol_tests)
+        add_executable(prefbar_render_resolution_tests
+            scripts/tests/test_render_resolution.cpp)
+        target_include_directories(prefbar_render_resolution_tests PRIVATE include)
+        target_compile_options(prefbar_render_resolution_tests PRIVATE -Wall -Wextra -UNDEBUG)
+        add_test(NAME prefbar_render_resolution_tests COMMAND prefbar_render_resolution_tests)
+
         add_executable(prefbar_crash_strike_tests
             scripts/tests/test_crash_strikes.cpp)
         target_include_directories(prefbar_crash_strike_tests PRIVATE include)
