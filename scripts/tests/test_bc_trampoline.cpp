@@ -139,6 +139,29 @@ void test_bounds_and_nulls() {
     check(slot.lock == 0, "null argument path releases the lock");
     check(slot.generation == 1, "null argument path publishes a generation");
     check(slot.count == 0, "null argument arrays are not dereferenced");
+
+    slot = {};
+    auto zero_count_exec = make_executable(reinterpret_cast<uint64_t>(&slot), 0);
+    if (!zero_count_exec.memory) {
+        check(false, "executable allocation succeeds for zero-count test");
+        return;
+    }
+    reinterpret_cast<SubmitFn>(zero_count_exec.memory)(
+        0, addresses, sizes, 0, 0, 0);
+    check(slot.lock == 0 && slot.generation == 1 && slot.count == 0,
+          "zero-count path publishes an empty snapshot and releases the lock");
+
+    slot = {};
+    auto null_addresses_exec =
+        make_executable(reinterpret_cast<uint64_t>(&slot), 0);
+    if (!null_addresses_exec.memory) {
+        check(false, "executable allocation succeeds for null-address test");
+        return;
+    }
+    reinterpret_cast<SubmitFn>(null_addresses_exec.memory)(
+        3, nullptr, sizes, 0, 0, 0);
+    check(slot.lock == 0 && slot.generation == 1 && slot.count == 0,
+          "null-address path publishes an empty snapshot and releases the lock");
 }
 
 void test_busy_slot_is_not_overwritten() {
