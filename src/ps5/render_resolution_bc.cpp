@@ -363,7 +363,10 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
         ctx.pid, static_cast<intptr_t>(slot_page), 0x1000);
     if (tramp_prot < 0 || fn_prot < 0 || slot_prot < 0 ||
         (tramp_prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC) ||
-        (fn_prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC) ||
+        /* GNM entry pages may be execute-only. Reads/writes go through the
+         * kernel dmap path; only instruction-fetch permission is required
+         * here because the page is temporarily changed to RWX below. */
+        (fn_prot & PROT_EXEC) == 0 ||
         (slot_prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE)) {
         fail("page-protection", fn_page, 0, hook_len);
         if (failure) {
