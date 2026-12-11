@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -35,6 +36,21 @@ inline void put32(std::vector<uint8_t>& out, uint32_t value) {
 inline void put64(std::vector<uint8_t>& out, uint64_t value) {
     for (unsigned i = 0; i < 8; ++i)
         out.push_back(static_cast<uint8_t>(value >> (8u * i)));
+}
+
+inline size_t emit_rel8(std::vector<uint8_t>& out, uint8_t opcode) {
+    put8(out, opcode);
+    const size_t displacement = out.size();
+    put8(out, 0);
+    return displacement;
+}
+
+inline void patch_rel8(std::vector<uint8_t>& out, size_t displacement,
+                       size_t target) {
+    const auto relative = static_cast<int64_t>(target) -
+                          static_cast<int64_t>(displacement + 1);
+    assert(relative >= -128 && relative <= 127);
+    out[displacement] = static_cast<uint8_t>(static_cast<int8_t>(relative));
 }
 
 /* kind 0/1: (rdi=count,rsi=addrs,rdx=sizes)
@@ -67,12 +83,16 @@ inline std::vector<uint8_t> build(const uint8_t* prologue, uint32_t hook_len,
     const uint8_t lock_prefix[] = {
         0xB8,0x01,0x00,0x00,0x00, // mov eax,1
         0x41,0x87,0x03,           // xchg dword ptr [r11],eax
-        0x85,0xC0,                // test eax,eax
-        0x75,0x66,                // jnz cleanup (another writer owns the slot)
-        0x41,0xC7,0x43,0x08      // mov dword ptr [r11+8],kind
+        0x85,0xC0                 // test eax,eax
     };
     for (uint8_t byte : lock_prefix)
         put8(code, byte);
+    const size_t busy_branch = emit_rel8(code, 0x75); // jnz cleanup
+
+    put8(code, 0x41);
+    put8(code, 0xC7);
+    put8(code, 0x43);
+    put8(code, 0x08);             // mov [r11+8],kind
     put32(code, kind);
 
     const uint8_t clear_count[] = {
@@ -99,34 +119,82 @@ inline std::vector<uint8_t> build(const uint8_t* prologue, uint32_t hook_len,
             put8(code, byte);
     }
 
-    const uint8_t copy[] = {
-        0x4D,0x85,0xD2, 0x74,0x3D, // test r10,r10; jz done
-        0x4D,0x85,0xE4, 0x74,0x38, // test r12,r12; jz done
-        0x4D,0x85,0xED, 0x74,0x33, // test r13,r13; jz done
-        0x49,0x83,0xFA,0x08, 0x76,0x06, // cmp r10,8; jbe clamped
-        0x41,0xBA,0x08,0x00,0x00,0x00, // mov r10d,8
-        0x45,0x89,0x53,0x0C,           // [r11+12]=r10d
-        0x4D,0x8D,0x73,0x10,           // lea r14,[r11+16]
-        0x45,0x31,0xFF,                // xor r15d,r15d
-        0x4D,0x39,0xD7, 0x73,0x17,     // loop: cmp r15,r10; jae done
-        0x4B,0x8B,0x04,0xFC,           // mov rax,[r12+r15*8]
-        0x4B,0x89,0x04,0xFE,           // mov [r14+r15*8],rax
-        0x43,0x8B,0x44,0xBD,0x00,     // mov eax,[r13+r15*4]
-        0x43,0x89,0x44,0xBB,0x50,     // mov [r11+r15*4+80],eax
-        0x41,0xFF,0xC7,                // inc r15d
-        0xEB,0xE4,                     // jmp loop
-        0x41,0xFF,0x43,0x04,           // done: inc [r11+4]
-        0x41,0xC7,0x03,0,0,0,0        // mov [r11],0 (release lock)
+    const uint8_t test_count[] = {0x4D,0x85,0xD2}; // test r10,r10
+    for (uint8_t byte : test_count)
+        put8(code, byte);
+    const size_t null_count_branch = emit_rel8(code, 0x74); // jz done
+
+    const uint8_t test_addresses[] = {0x4D,0x85,0xE4}; // test r12,r12
+    for (uint8_t byte : test_addresses)
+        put8(code, byte);
+    const size_t null_addresses_branch = emit_rel8(code, 0x74); // jz done
+
+    const uint8_t test_sizes[] = {0x4D,0x85,0xED}; // test r13,r13
+    for (uint8_t byte : test_sizes)
+        put8(code, byte);
+    const size_t null_sizes_branch = emit_rel8(code, 0x74); // jz done
+
+    const uint8_t compare_count[] = {0x49,0x83,0xFA,0x08}; // cmp r10,8
+    for (uint8_t byte : compare_count)
+        put8(code, byte);
+    const size_t clamp_branch = emit_rel8(code, 0x76); // jbe clamped
+    const uint8_t clamp_count[] = {
+        0x41,0xBA,0x08,0x00,0x00,0x00 // mov r10d,8
     };
-    for (uint8_t byte : copy)
+    for (uint8_t byte : clamp_count)
+        put8(code, byte);
+    patch_rel8(code, clamp_branch, code.size());
+
+    const uint8_t setup_copy[] = {
+        0x45,0x89,0x53,0x0C, // [r11+12]=r10d
+        0x4D,0x8D,0x73,0x10, // lea r14,[r11+16]
+        0x45,0x31,0xFF       // xor r15d,r15d
+    };
+    for (uint8_t byte : setup_copy)
         put8(code, byte);
 
+    const size_t loop_label = code.size();
+    const uint8_t compare_index[] = {0x4D,0x39,0xD7}; // cmp r15,r10
+    for (uint8_t byte : compare_index)
+        put8(code, byte);
+    const size_t loop_done_branch = emit_rel8(code, 0x73); // jae done
+
+    const uint8_t copy_pair[] = {
+        0x4B,0x8B,0x04,0xFC,       // mov rax,[r12+r15*8]
+        0x4B,0x89,0x04,0xFE,       // mov [r14+r15*8],rax
+        0x43,0x8B,0x44,0xBD,0x00, // mov eax,[r13+r15*4]
+        0x43,0x89,0x44,0xBB,0x50  // mov [r11+r15*4+80],eax
+    };
+    for (uint8_t byte : copy_pair)
+        put8(code, byte);
+
+    const uint8_t increment_index[] = {0x41,0xFF,0xC7}; // inc r15d
+    for (uint8_t byte : increment_index)
+        put8(code, byte);
+    const size_t loop_back_branch = emit_rel8(code, 0xEB); // jmp loop
+    patch_rel8(code, loop_back_branch, loop_label);
+
+    const size_t done_label = code.size();
+    const uint8_t publish[] = {
+        0x41,0xFF,0x43,0x04,       // inc dword ptr [r11+4]
+        0x41,0xC7,0x03,0,0,0,0   // mov dword ptr [r11],0
+    };
+    for (uint8_t byte : publish)
+        put8(code, byte);
+
+    const size_t cleanup_label = code.size();
     const uint8_t cleanup[] = {
         0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C,
         0x41,0x5B, 0x41,0x5A, 0x58, 0x9D
     };
     for (uint8_t byte : cleanup)
         put8(code, byte);
+
+    patch_rel8(code, busy_branch, cleanup_label);
+    patch_rel8(code, null_count_branch, done_label);
+    patch_rel8(code, null_addresses_branch, done_label);
+    patch_rel8(code, null_sizes_branch, done_label);
+    patch_rel8(code, loop_done_branch, done_label);
 
     for (uint32_t i = 0; i < hook_len; ++i)
         put8(code, prologue[i]);
