@@ -15,7 +15,7 @@ The PS5-native path already exists and works. This work adds:
 | Area | File |
 |---|---|
 | Shared cross-process DMAP read/write | `include/prefbar/proc_dmap.hpp`, `src/ps5/proc_dmap.cpp` |
-| RES / video-out reader | `include/prefbar/video_out.hpp`, `src/ps5/video_out.cpp` |
+| RES / video-out reader (currently framebuffer; needs display-mode getter) | `include/prefbar/video_out.hpp`, `src/ps5/video_out.cpp` |
 | PS5-native RENDER | `src/ps5/render_resolution.cpp`, `include/prefbar/ctx_shadow.hpp` |
 | PS4 BC RENDER backend | `src/ps5/render_resolution_bc.cpp` |
 | PM4 decoder (ported from OnionHEN) | `include/prefbar/pm4_scan.hpp` |
@@ -163,21 +163,51 @@ unknown after the hook installs.
   - PS4 `DB_Z_INFO` = `0x028040` → index `0x10`
   Add depth-bound filtering using those PS4 offsets.
 
-## 7. OUTPUT / RES finding (not a PrefBar bug)
+## 7. OUTPUT / RES: required semantics vs current reader
 
-Latest log:
+Product requirement: **OUTPUT must be the display/output mode** (what the PS5 is
+sending to the screen), not a framebuffer or scanout surface. The two user-facing
+values are:
+
+1. **OUTPUT** — display resolution + refresh.
+2. **RENDER** — game internal render resolution (PS5 done, PS4 in progress).
+
+Current implementation reads `sceVideoOutGetResolutionStatus` and uses its
+full/pane fields:
 
 ```text
-render.bc.setup (GNM handle present)
 res.videoout  output mode 3840x2160 pane 3840x2160 with refresh
 ```
 
-`full` and `pane` are both `3840x2160`, so the PS5 video-out API really reports
-4K60. If the PS5 UI setting is 1080p, check the actual PS5
-Settings → Screen and Video → Video Output value, HDMI chain/AVR/capture card,
-and whether a 2160p mode is being forced. PrefBar currently reports what
-`sceVideoOutGetResolutionStatus` returns. PS5 has no 240 Hz output mode; 120 Hz
-is the maximum refresh enum in this API.
+On this console both full and pane are `3840x2160`, while the user reports a
+1080p/240 Hz display and a 1080p PS5 video setting. That means the current reader
+is exposing a framebuffer/scanout surface, which is **not** acceptable for
+OUTPUT. Do not ship framebuffer values as OUTPUT.
+
+Next step for OUTPUT: treat this as a separate probe and only publish OUTPUT when a
+real display/output mode is available.
+
+Candidate exports (private, undocumented; `libSceVideoOut`):
+
+- `sceVideoOutGetCurrentOutputMode_`
+- `sceVideoOutSysGetCurrentOutputMode`
+- `sceVideoOutGetDeviceInfoEx_`
+- `sceVideoOutGetOutputStatus`
+- `sceVideoOutGetPortStatusInfo_`
+- `sceVideoOutGetHdmiRawEdid_` (EDID gives monitor capability, not current mode)
+- `sceVideoOutSysGetResolutionStatus2`
+
+Approach:
+
+1. Hex-dump the raw `sceVideoOutGetResolutionStatus` buffer once (0x80 bytes) to
+   see whether a real display mode exists at a different offset than the PS4 layout.
+2. Resolve the candidate exports by name via `kernel_dynlib_dlsym`; try one per
+   diagnostic payload with an oversized zeroed buffer and log the raw result.
+3. Prefer a current-output-mode/port-status API. EDID is a fallback for display
+   capability, not the active mode.
+4. If no reliable display-mode source is found, **omit OUTPUT** rather than show
+   the framebuffer. PS5 has no 240 Hz output mode; 120 Hz is the maximum refresh
+   enum in this API.
 
 ## 8. Safety
 
@@ -247,8 +277,14 @@ new unique-key `render.bc.*` stage lines.
 
 ## 11. Bottom line
 
-The PM4 decoder and the BC submit-argument design are ready. The blocker is
-finding a safe code cave in the BC title. Do not rewrite the PM4 code yet. Fix the
-log cooldown, then replace in-memory ELF header parsing with on-disk section parsing
-or a mapped-exec-page cave scan. Once a hook installs and a submit is captured, the
-remaining work is GPU-address translation and depth-register tuning.
+Two separate tracks:
+
+1. **OUTPUT** must come from a real display/output-mode API. The current
+   `GetResolutionStatus` full/pane values are framebuffer data and must not be
+   published as OUTPUT. Probe the private VideoOut getters; if none is reliable,
+   omit OUTPUT.
+2. **PS4 BC RENDER** is blocked on finding a safe code cave in the BC title. Do not
+   rewrite the PM4 code yet. Fix the log cooldown, then replace in-memory ELF header
+   parsing with on-disk section parsing or a mapped-exec-page cave scan. Once a hook
+   installs and a submit is captured, the remaining work is GPU-address translation
+   and depth-register tuning.
