@@ -40,7 +40,7 @@ constexpr uint64_t kSecond = 1000000000ULL;
 constexpr uint64_t kHoldNs = 3ULL * kSecond;
 constexpr uint32_t kMaxDcbs = prefbar::bc_trampoline::kMaxDcbs;
 constexpr uint32_t kMaxDcbBytes = 512u * 1024u;
-constexpr uint64_t kHookMin = 14;
+constexpr uint64_t kHookMin = prefbar::bc_trampoline::kEntryPatchBytes;
 using CaptureSlot = prefbar::bc_trampoline::CaptureSlot;
 constexpr size_t kCaptureSlotBytes = sizeof(CaptureSlot);
 constexpr size_t kTextReserveBytes = 0x300;
@@ -302,8 +302,10 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
         return false;
     };
 
-    if (!hook || fn == 0 || (fn & 0xFFFULL) > 0xFF2ULL)
-        return fail("invalid-target", fn, 0); // keep the 14-byte patch in-page
+    if (!hook || fn == 0 ||
+        (fn & 0xFFFULL) >
+            (0x1000ULL - prefbar::bc_trampoline::kEntryPatchBytes))
+        return fail("invalid-target", fn, 0); // keep the entry patch in-page
 
     if (!prefbar::dmap::read(ctx, fn, prologue, sizeof(prologue)))
         return fail("prologue-read", fn, 0);
@@ -462,31 +464,30 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
         }
     }
 
-    uint8_t patch[14] = {0xFF, 0x25, 0, 0, 0, 0};
-    std::memcpy(patch + 6, &tramp, sizeof(tramp));
+    const auto patch = prefbar::bc_trampoline::make_entry_patch(tramp);
     bool patch_attempted = false;
     if (written) {
         patch_attempted = true;
-        written = prefbar::dmap::write(ctx, fn, patch, sizeof(patch));
+        written = prefbar::dmap::write(ctx, fn, patch.data(), patch.size());
         if (!written) {
             write_failure_stage = "entry-patch-write";
             write_failure_address = fn;
         }
     }
     if (written) {
-        uint8_t verify_patch[sizeof(patch)]{};
-        if (!prefbar::dmap::read(ctx, fn, verify_patch, sizeof(patch))) {
+        uint8_t verify_patch[prefbar::bc_trampoline::kEntryPatchBytes]{};
+        if (!prefbar::dmap::read(ctx, fn, verify_patch, patch.size())) {
             written = false;
             write_failure_stage = "entry-patch-readback";
             write_failure_address = fn;
-        } else if (std::memcmp(verify_patch, patch, sizeof(patch)) != 0) {
+        } else if (std::memcmp(verify_patch, patch.data(), patch.size()) != 0) {
             written = false;
             write_failure_stage = "entry-patch-compare";
             write_failure_address = fn;
         }
     }
     if (!written && patch_attempted)
-        (void)prefbar::dmap::write(ctx, fn, prologue, sizeof(patch));
+        (void)prefbar::dmap::write(ctx, fn, prologue, patch.size());
 
     if (fn_writable && fn_page != tramp_page &&
         kernel_mprotect(ctx.pid, static_cast<intptr_t>(fn_page), 0x1000,
