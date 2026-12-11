@@ -60,7 +60,7 @@ Host tests do not require the PS5 SDK and do not produce a PS5 payload:
 make test
 ```
 
-This configures the root CMake project with `PREFBAR_BUILD_PS5=OFF`, builds the seven test executables under `build-host/`, and runs CTest. The suite covers telemetry wire-format validation, diagnostic-event and configuration behavior, telemetry-pool handling, adaptive DCE counter selection, touchpad triple-click handling, ShellUI hook-protocol validation, and crash-strike tracking. The hook-protocol test checks firmware/backend selection, EFAULT diagnostic conditions, and validation of the one-byte main-thread-guard request.
+This configures the root CMake project with `PREFBAR_BUILD_PS5=OFF`, builds the eight test executables under `build-host/`, and runs CTest. The suite covers telemetry wire-format validation, diagnostic-event and configuration behavior, telemetry-pool handling, adaptive DCE counter selection, touchpad triple-click handling, ShellUI hook-protocol validation, RENDER register decoding and scene-tracker behavior, and crash-strike tracking. The hook-protocol test checks firmware/backend selection, EFAULT diagnostic conditions, and validation of the one-byte main-thread-guard request.
 
 ## Build options
 

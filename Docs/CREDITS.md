@@ -10,3 +10,5 @@ PrefBar has its own controller organization, telemetry packet, telemetry worker 
 - **etaHEN** — LightningMods and contributors: telemetry API/source reference for DCE, CPU, memory and sensor integrations; it is not a build dependency or separately included source checkout. https://github.com/etaHEN/etaHEN
 
 PrefBar-specific organization is centered on `src/ps5/prefbar_controller.cpp`, `src/ps5/telemetry/prefbar_telemetry.c`, `src/ps5/shellui_payload/`, and `include/prefbar/`.
+
+- **OnionHEN Mod** — OnionHEN Mod contributors, GPL-3.0-or-later: reference and adapted implementation for the GFX10 context-register shadow decoder, scene-pass selection, hysteresis tracker, and read-only DMAP translation used by the optional RENDER metric. https://github.com/windystrife/onionhen-mod

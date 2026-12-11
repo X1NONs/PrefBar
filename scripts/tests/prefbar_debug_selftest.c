@@ -34,6 +34,7 @@ static void reset(const char *conf)
         }
     }
     memset(&g_dbg, 0, sizeof g_dbg);
+    memset(&g_render_resolution, 0, sizeof g_render_resolution);
     g_sim_toasts = 0;
 }
 
@@ -257,8 +258,9 @@ static void test_config_file_and_values(void)
     CHECK(cfg.show_fps && cfg.show_frametime && cfg.show_1percent_low &&
               cfg.show_cpu_usage && cfg.show_cpu_temp && cfg.show_cpu_clock &&
               cfg.show_gpu_temp && cfg.show_gpu_clock && cfg.show_fan_duty &&
-              cfg.show_ram && cfg.show_vram && cfg.show_power && !cfg.gpu_temp_label_soc,
-          "each independent telemetry toggle should default to enabled");
+              cfg.show_ram && cfg.show_vram && cfg.show_power && !cfg.gpu_temp_label_soc &&
+              !cfg.show_render_resolution,
+          "existing toggles default on and experimental RENDER defaults off");
 
     FILE *defaults_file = fopen(PREFBAR_CONFIG_PATH, "r");
     char defaults_text[8192] = {0};
@@ -313,8 +315,8 @@ static void test_config_file_and_values(void)
               cfg.show_cpu_clock == 0 && cfg.show_gpu_clock == 0 &&
               cfg.show_fan_duty == 0 && cfg.show_power == 0,
           "legacy group switches should seed all corresponding new controls as disabled");
-    CHECK(cfg.gpu_temp_label_soc == 0,
-          "missing temperature label option should migrate to the user-facing GPU label");
+    CHECK(cfg.gpu_temp_label_soc == 0 && cfg.show_render_resolution == 0,
+          "missing temperature label and RENDER options should migrate safely");
     CHECK(cfg.overlay_horizontal == 1 &&
               cfg.overlay_horizontal_spacing == PREFBAR_HORIZONTAL_SPACING_LONG &&
               cfg.overlay_horizontal_align == PREFBAR_HORIZONTAL_ALIGN_CENTER,
@@ -465,7 +467,7 @@ static void test_config_header_upgrades_any_release(void)
         if (body)
         {
             static const char expected_migration[] =
-                "\n[notifications]\nwarning_notifications=0\n";
+                "\n[notifications]\nwarning_notifications=0\n\n[telemetry]\nshow_render_resolution=0\n";
             const size_t original_body_len = sizeof(config_body) - 1;
             CHECK(strncmp(body + 1, config_body, original_body_len) == 0,
                   "version %s config should preserve all original comments and settings",
@@ -893,9 +895,53 @@ static void test_power_sensor_and_row(void)
         sens.core[i] = 30.0f;
         sens.dbg_ratio[i] = 0.5f;
     }
+    cfg.show_render_resolution = 1;
+    g_render_resolution.available = 1;
+    g_render_resolution.width = 2560;
+    g_render_resolution.height = 1440;
     n = build_rows(&cfg, &report, &sens, rows);
-    CHECK(n == PREFBAR_ROWS,
-          "all 12 independent metrics plus two diagnostics should fit (%d/%d)", n, PREFBAR_ROWS);
+    CHECK(n == PREFBAR_ROWS && strstr(rows[3], "RENDER 2560x1440") != NULL,
+          "all 13 metrics plus two diagnostics should fit (%d/%d)", n, PREFBAR_ROWS);
+}
+
+static void test_render_resolution_row_and_status(void)
+{
+    reset(NULL);
+    config_t cfg;
+    config_defaults(&cfg);
+    cfg.sensors = 0;
+    cfg.show_fps = 0;
+    cfg.show_frametime = 0;
+    cfg.show_1percent_low = 0;
+    cfg.show_render_resolution = 1;
+    report_t report = {0};
+    sensors_t sensors = {0};
+    char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN];
+
+    g_render_resolution.available = 1;
+    g_render_resolution.width = 1920;
+    g_render_resolution.height = 1080;
+    int count = build_rows(&cfg, &report, &sensors, rows);
+    CHECK(count == 1 && strcmp(rows[0], "RENDER 1920x1080") == 0,
+          "enabled RENDER setting adds one internal-resolution row");
+
+    char kv[1024];
+    format_kv(&report, &sensors, kv, sizeof kv);
+    CHECK(strstr(kv, "render_resolution=1920x1080\n") &&
+              strstr(kv, "render_width=1920\n") &&
+              strstr(kv, "render_height=1080\n"),
+          "status.kv exposes the selected RENDER dimensions");
+
+    cfg.show_render_resolution = 0;
+    count = build_rows(&cfg, &report, &sensors, rows);
+    CHECK(count == 1 && rows[0][0] == '\0',
+          "disabled RENDER setting does not occupy an overlay row");
+
+    g_render_resolution.available = 0;
+    cfg.show_render_resolution = 1;
+    count = build_rows(&cfg, &report, &sensors, rows);
+    CHECK(count == 1 && rows[0][0] == '\0',
+          "unavailable RENDER reading is omitted");
 }
 
 static void test_reload_config_preserves_last_good(void)
@@ -973,6 +1019,7 @@ int main(void)
     test_overlay_format_and_compact_groups();
     test_clock_sensor_and_row();
     test_power_sensor_and_row();
+    test_render_resolution_row_and_status();
     test_reload_config_preserves_last_good();
     test_toast_cap();
     test_rotation();
