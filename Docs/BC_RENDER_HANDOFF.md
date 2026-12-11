@@ -27,39 +27,24 @@ The PS5-native path already exists and works. This work adds:
 Local test payloads for hardware runs (not committed): `RenderTest_1..4.elf`.
 Latest: `RenderTest_4.elf` sha256 `410defd16484c3cae7ee4a61a0ec3810cf5e4c78c6e92b1fe34b98f5e00b5c79`
 
-## 3. Latest supplied hardware result (before the follow-up fix)
+## 3. Latest supplied hardware result — hook installs, title crashes
 
-The latest supplied log is from a PS4 BC title (`CUSA00093`):
+The latest supplied PS5 BC run for `CUSA00093` shows:
 
 ```text
-[    5.156] INFO game.detected    game detected (pid 841, title CUSA00093)
-[    6.020] INFO render.bc.gnm.handle GNM handle=53
-[    6.024] TRC  render.bc.rtld   runtime sections: image=2 GNM=2
-[    6.026] INFO render.bc.alloc.process_image using runtime image text/data tails
-[    6.027] TRC  render.bc.resolve.flip_workload Ga6r7H6Y0RI -> 0x8005451a0
-[    6.031] WARN render.bc.hook_fail.flip_workload ... stage=page-protection ... prot=5/4/3
+[    4.084] TRC  render.bc.resolve.flip_workload Ga6r7H6Y0RI -> 0x8005451a0
+[    4.088] INFO render.bc.hook.flip_workload GNM hook Ga6r7H6Y0RI fn=0x8005451a0 tramp=0x132ff20 slot=0x23aff90 len=17
+[    4.089] INFO render.bc.ready  one GNM submit hook active
+[    4.090] TRC  render.bc.idle.capture GNM hooks installed, no submit captured
 ...
-[    6.042] WARN render.bc.hook.none no supported GNM submit entry point installed
+[    6.726] INFO game.exited      game process no longer present (pid 865)
 ```
 
-This narrows the blocker substantially:
+The game reports `0xA0020328 (SYSTEM_XO_VIOLATION)` on its `eboot.bin` thread. The hook installs, but no submit capture arrives before the title exits. Therefore the protection preflight blocker is resolved; the new blocker is execution through the patched GNM entry.
 
-- BC process detection and GNM discovery work.
-- Runtime section discovery succeeds for both the process image and GNM module.
-- The process-image section-tail allocator finds candidate text/data space.
-- All four GNM NIDs resolve.
-- Hook installation stops at the protection preflight. The reported tuple is
-  `trampoline=5`, `target=4`, `slot=3`: RX, execute-only, and RW respectively
-  (`PROT_READ=1`, `PROT_WRITE=2`, `PROT_EXEC=4`).
-- The old preflight incorrectly required the target function page to be readable
-  as well as executable. The actual target mapping is execute-only, so all four
-  hooks were rejected before `kernel_mprotect`, patching, or PM4 scanning.
-- There is no hook-install success, DCB capture, or render candidate in this run.
+The entry patch at this point was `FF 25 00 00 00 00 <trampoline-address>`, an RIP-relative indirect jump. That instruction reads its target pointer as **data** from the bytes immediately following the jump. The target function page is execute-only (`prot=4`), so the pointer read violates XO protection when the game first enters the hook. This explains the crash timing and the absence of `render.bc.capture`.
 
-A follow-up source change now accepts an execute-only target page while still
-requiring an executable trampoline and a readable/writable capture slot. This
-log predates that change; a new console run is required to see whether the
-subsequent `kernel_mprotect` and patch stages succeed.
+The entry stub is being replaced with a register-indirect form (`movabs r11, trampoline; jmp r11`). This loads the address from instruction-immediate bytes and branches through a register, so it does not read data from the execute-only GNM text page. `r11` is caller-saved in the GNM SysV ABI and is not used for the function's arguments. This change still needs a new console run.
 
 ## 4. Important discovery: debug-log cooldown hides diagnostics
 
@@ -387,3 +372,26 @@ The exact generated trampoline was compiled and executed on an x86-64 host with
 `-Wall -Wextra -Werror` under both AddressSanitizer/UBSan and an optimized
 `-O2 -DNDEBUG` build; both test runs passed. This is targeted host validation,
 not a PS5 Payload SDK build or hardware validation.
+
+
+## 14. XO fault after hook installation
+
+The later hardware log proves that the previous execute-only permission preflight fix
+allowed the hook to install. It also exposed a second bug in the entry patch: the old
+`FF 25 [RIP+0]` stub dereferenced an inline pointer from the GNM function page.
+Because that page is execute-only, the indirect-memory read can raise
+`SYSTEM_XO_VIOLATION`. This is consistent with the console report and with the
+PS5Link SDK note that data reads from execute-only text cause this exception:
+https://github.com/Rufidj/ps5link-sdk#debugging
+
+The patch now uses `49 BB <imm64> 41 FF E3` (`movabs r11, trampoline; jmp r11`).
+It is 13 bytes and performs no data-memory read from the GNM entry page. `r11` is a
+caller-saved scratch register under the GNM SysV ABI; the submit arguments remain in
+their original registers. The hook's prologue decoder now copies at least the patch
+length, and the page-boundary check uses the exact patch size.
+
+Host tests verify the emitted opcode/address and execute the exact entry stub against
+a small x86-64 trampoline. This does not reproduce the console's hardware XO page
+permissions, and it does not replace a real BC title launch test. The next console
+run must confirm that the title starts normally, emits `render.bc.capture`, and
+does not report `SYSTEM_XO_VIOLATION`.
