@@ -96,7 +96,14 @@ carves a trampoline from section tails. That is why its BC hook works.
 
 ## 6. Recommended next steps (ordered)
 
-### Step 1 — Fix diagnostics (required before further guessing)
+### Step 1 — Diagnostics and runtime-section discovery
+
+**Status update:** unique per-stage diagnostic keys and the bounded runtime-section
+reader described in §12 have now been added. The original in-memory ELF-header
+parser and arbitrary whole-module cave scan were removed.
+
+The old alternatives below are retained as investigation history, not as the
+current implementation plan.
 
 - Use unique log keys per stage.
 - Log:
@@ -110,24 +117,20 @@ carves a trampoline from section tails. That is why its BC hook works.
 
 Preferred options, in order:
 
-1. **On-disk module parse**
-   Read `/system/common/lib/libSceGnmDriver.sprx` (and `/system/priv/lib/...`) from
-   the controller, parse its ELF section/program headers, use `sh_addr`/`p_vaddr`
-   with the runtime `base` to compute a section tail. This avoids needing mapped
-   headers.
+1. **Current implementation: runtime RTLD metadata**  
+   The minimal reader in `src/ps5/bc_rtld.cpp` uses the upstream module-object
+   and section metadata layout. It finds the process image and GNM module, then
+   considers their runtime text/data section tails.
 
-2. **Mapped-page scan around the GNM module**
-   Starting at `base`, walk pages with `prefbar::dmap::translate()` and
-   `kernel_get_vmem_protection(pid, addr, 0x1000)`:
-   - collect readable/executable pages,
-   - stop after a bounded window (e.g. 16 MiB or N unmapped pages),
-   - search for a `0x100`-byte `0x00`/`0xCC` cave inside an executable page.
-   This avoids ELF headers entirely and is read-only until the hook install.
+2. **No broad address-space cave scan**  
+   Allocation is restricted to mapped, permission-checked, zero/INT3 padding
+   near the end of those section records. If no candidate satisfies the checks,
+   setup fails closed. This still needs firmware/hardware confirmation.
 
-3. **Port minimal `libonion_rtld`**
-   Use runtime module metadata (`enumerate_modules`, `find_module_by_name`,
-   `ModuleSection`, `SectionTailAllocator`). This is the proven OnionHEN path but
-   pulls in more code.
+3. **Do not fall back to guessed ELF offsets**  
+   Do not reintroduce the old mapped-ELF-header parser or widen the zero-byte
+   scan to arbitrary module memory. If the RTLD metadata does not validate on
+   the target firmware, gather its diagnostics and revise the metadata reader.
 
 ### Step 3 — Verify hooks install and fire
 
@@ -275,19 +278,34 @@ Collect from hardware:
 The cleanest next log needs the full `game.detected` onward block, including the
 new unique-key `render.bc.*` stage lines.
 
-## 11. Bottom line
+## 11. Current status and remaining validation
 
-Two separate tracks:
+There are still two independent tracks:
 
-1. **OUTPUT** must come from a real display/output-mode API. The current
-   `GetResolutionStatus` full/pane values are framebuffer data and must not be
-   published as OUTPUT. Probe the private VideoOut getters; if none is reliable,
-   omit OUTPUT.
-2. **PS4 BC RENDER** is blocked on finding a safe code cave in the BC title. Do not
-   rewrite the PM4 code yet. Fix the log cooldown, then replace in-memory ELF header
-   parsing with on-disk section parsing or a mapped-exec-page cave scan. Once a hook
-   installs and a submit is captured, the remaining work is GPU-address translation
-   and depth-register tuning.
+1. **OUTPUT** remains unverified. The current
+   `sceVideoOutGetResolutionStatus` full/pane values are not accepted as a
+   trustworthy active HDMI output mode. Do not label those framebuffer values
+   as OUTPUT. This track has not been repaired by the BC RENDER work.
+
+2. **PS4 BC RENDER** now has source-level implementations for runtime RTLD
+   section discovery, a single-entry GNM submit hook, submit-time DCB argument
+   snapshots, and PM4 viewport/scissor plus depth-target matching. The original
+   ELF-header/cave-search blocker has been replaced with section-bounded
+   allocation, but that allocation is not yet proven on the target firmware.
+
+3. **Before calling BC RENDER working**, build with the actual PS5 Payload SDK
+   and verify on the console that:
+   - RTLD module and section metadata are valid for the active BC process;
+   - a suitable unused section-tail region exists and protection checks pass;
+   - the selected GNM entry point's ABI/prologue is correct and the hook fires;
+   - submitted DCB addresses translate to readable process memory (otherwise a
+     GPU-to-CPU mapping is still required);
+   - real command buffers produce calibrated PM4/depth votes.
+
+The hook still patches a live process entry point. Prologue checks fail closed for
+relative or RIP-relative instructions, but this is experimental code and has not
+been proven safe under a running title on hardware. Do not treat host tests as a
+substitute for that validation. See §12 for the exact source changes.
 
 
 ## 12. Implementation update — source changes, hardware status unverified
