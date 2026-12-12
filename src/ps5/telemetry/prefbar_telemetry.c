@@ -15,9 +15,12 @@
  * "debug_notify" in prefbar.conf, shown as system toasts (see Docs/HOW_IT_WORKS.md).
  *
  * Memory access policy
- *   - no game-process memory writes, injection, or patching
- *   - optional RENDER telemetry reads only the AGC context-register shadow
- *     through a guarded, read-only DMAP path when explicitly enabled
+ *   - no game-process memory writes or patching on the PS5-native path
+ *   - PS5-native RENDER reads only the AGC context-register shadow through a
+ *     guarded, read-only DMAP path
+ *   - PS4 BC RENDER is experimental: it patches live GNM submit entry points
+ *     and writes trampolines/capture slots into the game process; see
+ *     Docs/BC_RENDER_HANDOFF.md and keep it away from general users
  *   - no direct manipulation of ShellUI UI objects; the renderer owns UI updates
  *
  * Provenance (all GPL-3.0, so this file is GPL-3.0-or-later)
@@ -742,7 +745,7 @@ static void migrate_config_options(void)
         if (add_show_gpu_clock)
             (void)fputs("show_gpu_clock=1\n", f);
         if (add_show_render_resolution)
-            (void)fputs("show_render_resolution=0\n", f);
+            (void)fputs("show_render_resolution=1\n", f);
         if (add_show_resolution)
             (void)fputs("show_resolution=1\n", f);
         if (add_gpu_temp_label)
@@ -801,7 +804,7 @@ static void ensure_default_config_file(void)
         "show_vram=1\n"
         "show_power=1\n"
         "show_resolution=1\n"
-        "show_render_resolution=0\n\n"
+        "show_render_resolution=1\n\n"
         "[input]\n"
         "touchpad_toggle=1\n\n"
         "[diagnostics]\n"
@@ -2718,7 +2721,7 @@ static void config_defaults(config_t *c)
     c->show_ram = 1;
     c->show_vram = 1;
     c->show_power = 1;
-    c->show_render_resolution = 0;
+    c->show_render_resolution = 1;
     c->show_resolution = 1;
     c->overlay_horizontal = 0;
     c->overlay_horizontal_spacing = PREFBAR_HORIZONTAL_SPACING_MEDIUM;
@@ -2814,7 +2817,7 @@ static void config_apply_value(config_t *c, const char *key, const char *value)
     CONFIG_INT("show_ram", show_ram, 1, 0, 1)
     CONFIG_INT("show_vram", show_vram, 1, 0, 1)
     CONFIG_INT("show_power", show_power, 1, 0, 1)
-    CONFIG_INT("show_render_resolution", show_render_resolution, 0, 0, 1)
+    CONFIG_INT("show_render_resolution", show_render_resolution, 1, 0, 1)
     CONFIG_INT("show_resolution", show_resolution, 1, 0, 1)
     CONFIG_INT("overlay_horizontal", overlay_horizontal, 0, 0, 1)
     if (strcmp(key, "overlay_format") == 0)

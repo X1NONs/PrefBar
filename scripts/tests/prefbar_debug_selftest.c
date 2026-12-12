@@ -260,8 +260,8 @@ static void test_config_file_and_values(void)
               cfg.show_cpu_usage && cfg.show_cpu_temp && cfg.show_cpu_clock &&
               cfg.show_gpu_temp && cfg.show_gpu_clock && cfg.show_fan_duty &&
               cfg.show_ram && cfg.show_vram && cfg.show_power && !cfg.gpu_temp_label_soc &&
-              !cfg.show_render_resolution,
-          "existing toggles default on and experimental RENDER defaults off");
+              cfg.show_render_resolution,
+          "existing toggles and RENDER default on");
 
     FILE *defaults_file = fopen(PREFBAR_CONFIG_PATH, "r");
     char defaults_text[8192] = {0};
@@ -316,7 +316,7 @@ static void test_config_file_and_values(void)
               cfg.show_cpu_clock == 0 && cfg.show_gpu_clock == 0 &&
               cfg.show_fan_duty == 0 && cfg.show_power == 0,
           "legacy group switches should seed all corresponding new controls as disabled");
-    CHECK(cfg.gpu_temp_label_soc == 0 && cfg.show_render_resolution == 0,
+    CHECK(cfg.gpu_temp_label_soc == 0 && cfg.show_render_resolution == 1,
           "missing temperature label and RENDER options should migrate safely");
     CHECK(cfg.overlay_horizontal == 1 &&
               cfg.overlay_horizontal_spacing == PREFBAR_HORIZONTAL_SPACING_LONG &&
@@ -468,7 +468,7 @@ static void test_config_header_upgrades_any_release(void)
         if (body)
         {
             static const char render_insert[] =
-                "show_render_resolution=0\nshow_resolution=1\n";
+                "show_render_resolution=1\nshow_resolution=1\n";
             static const char expected_notifications[] =
                 "\n[notifications]\nwarning_notifications=0\n\n";
             const size_t original_body_len = sizeof(config_body) - 1;

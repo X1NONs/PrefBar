@@ -78,11 +78,11 @@ The controller waits for stable process observations before starting the rendere
 
 `src/ps5/telemetry/prefbar_telemetry.c` runs as a thread inside the controller payload. It samples the display flip counter through `/dev/dce` when a game process is ready, maintains frame statistics, queries optional system telemetry APIs, writes status/diagnostic files, and sends overlay rows to the renderer.
 
-The telemetry worker does not write game-process memory. The optional RENDER metric is disabled by default; when enabled, it performs read-only DMAP reads of the AGC context-register shadow for the stable game PID published by the controller. It does not inject code, issue ioctls to the game, or modify game memory. The DCE counter is used as the source for frame statistics and is normally read from the 64-bit field at offset 0x08 of the DCE reply. On older firmware, that field may remain unchanged even when the ioctl succeeds; while it has not advanced in the current game, the worker looks for another field that rises at a steady, plausible frame rate (10 to 250 per second, within 12 FPS across two half-second windows). The fallback is dropped after three windows without movement, and offset 0x08 takes priority again as soon as it advances. Common FPS for PS5 reported a counter at offset 0x10 on firmware 4.51; this adaptive fallback addresses the older-firmware reports in issue #17. Field changes are logged as `dce.counter` in `debug.log`. Sensor APIs are optional/weakly linked, so a metric can be unavailable on a particular firmware or runtime environment.
+The telemetry worker's PS5-native RENDER path does not write game-process memory. It performs read-only DMAP reads of the AGC context-register shadow for the stable game PID published by the controller. It does not inject code, issue ioctls to the game, or modify game memory. The PS4 backward-compatibility RENDER path is separate and experimental: it patches live GNM submit entry points in the game process, changes page protections, and writes trampolines and capture slots into game memory. Treat that path as unsupported for general users and test it only on a console you can recover. The DCE counter is used as the source for frame statistics and is normally read from the 64-bit field at offset 0x08 of the DCE reply. On older firmware, that field may remain unchanged even when the ioctl succeeds; while it has not advanced in the current game, the worker looks for another field that rises at a steady, plausible frame rate (10 to 250 per second, within 12 FPS across two half-second windows). The fallback is dropped after three windows without movement, and offset 0x08 takes priority again as soon as it advances. Common FPS for PS5 reported a counter at offset 0x10 on firmware 4.51; this adaptive fallback addresses the older-firmware reports in issue #17. Field changes are logged as `dce.counter` in `debug.log`. Sensor APIs are optional/weakly linked, so a metric can be unavailable on a particular firmware or runtime environment.
 
 Disabled or unavailable metrics are compacted, so later enabled metrics move into the next available row instead of leaving blank gaps. Each FPS, frametime, 1% low, CPU usage, CPU temperature, CPU clock, GPU temperature (SoC sensor 0), GPU clock, fan duty, RAM, VRAM, and power metric has its own switch. This compacted sequence is shared by vertical and horizontal layouts. When all metrics are disabled or unavailable, PrefBar sends an empty row to clear previously displayed text.
 
-The current overlay can show thirteen independently selectable metrics (RENDER is experimental and disabled by default):
+The current overlay can show thirteen independently selectable metrics (RENDER is experimental and enabled by default; PS4 BC hooking is experimental and can panic the console):
 
 - FPS, average frametime, and 1% low.
 - CPU utilization, CPU temperature, and CPU clock.
@@ -98,7 +98,7 @@ The PWR metric uses the optional sceKernelGetSocPowerConsumption kernel API. Its
 
 **Fan duty is not fan RPM.** The currently used fan API reports a Q10 duty value, converted to a percentage. The project does not claim that this API supplies tachometer RPM.
 
-When RENDER is enabled, the worker takes 24 samples about 4 ms apart once per second, collects candidates in a 3-second window, and applies a 10-second hysteresis period before accepting a smaller scene extent. The selected value is the dominant depth-matched scene extent over that window, not a per-frame reading. A cached video-out mode supplies the aspect-ratio and upper-bound filter; if that mode cannot be read, the selector falls back to 16:9 without an output-size cap. The current context-shadow address/register layout is verified by the reference project on firmware 10.40 only. Other firmware versions are unverified and the metric is omitted when the memory mapping or register validation fails. PS5-native titles are expected; PS4 backward-compatible titles use a different graphics path and are not currently supported.
+When RENDER is enabled, the PS5-native path takes 24 samples about 4 ms apart once per second, collects candidates in a 3-second window, and applies a 10-second hysteresis period before accepting a smaller scene extent. The selected value is the dominant depth-matched scene extent over that window, not a per-frame reading. A cached video-out mode supplies the aspect-ratio and upper-bound filter; if that mode cannot be read, the selector falls back to 16:9 without an output-size cap. The current context-shadow address/register layout is verified by the reference project on firmware 10.40 only. Other firmware versions are unverified and the metric is omitted when the memory mapping or register validation fails. PS4 backward-compatible titles use the experimental BC path documented in `Docs/BC_RENDER_HANDOFF.md`; it installs GNM submit hooks and is not suitable for general distribution.
 
 The telemetry worker writes human-readable `status.txt` and key/value `status.kv` files under `/data/prefbar`. When available, `status.kv` includes `render_resolution`, `render_width`, and `render_height`. It also appends debug events to `debug.log`; optional diagnostic captures are written to `diag.txt`.
 
@@ -171,6 +171,8 @@ All boolean values use `0` (off) or `1` (on).
 | `show_ram` | Show RAM usage | `0` or `1`; default `1` |
 | `show_vram` | Show VRAM usage | `0` or `1`; default `1` |
 | `show_power` | Show SoC APU power in watts when available | `0` or `1`; default `1` |
+| `show_resolution` | Show the display/output mode (RES) | `0` or `1`; default `1` |
+| `show_render_resolution` | Show the internal 3D render extent (RENDER) | `0` or `1`; default `1` |
 | `touchpad_toggle` | Enable triple-click overlay visibility control | `0` or `1`; default `1` |
 | `diag` | Enable diagnostic captures | `0` or `1`; default `0` in the embedded PS5 build |
 | `poll_us` | Telemetry polling interval in microseconds | `500`–`20000`; default `2000` |
@@ -220,6 +222,8 @@ show_fan_duty=1
 show_ram=1
 show_vram=1
 show_power=1
+show_resolution=1
+show_render_resolution=1
 
 [input]
 touchpad_toggle=1
