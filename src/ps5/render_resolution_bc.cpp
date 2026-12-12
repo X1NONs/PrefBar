@@ -13,6 +13,7 @@
 #include "prefbar/bc_trampoline.hpp"
 #include "prefbar/pm4_scan.hpp"
 #include "prefbar/proc_dmap.hpp"
+#include "prefbar/video_out.hpp"
 
 #include <ps5/kernel.h>
 
@@ -37,13 +38,19 @@ namespace {
 namespace pm4 = prefbar::pm4;
 
 constexpr uint64_t kSecond = 1000000000ULL;
-constexpr uint64_t kHoldNs = 3ULL * kSecond;
 constexpr uint32_t kMaxDcbs = prefbar::bc_trampoline::kMaxDcbs;
 constexpr uint32_t kMaxDcbBytes = 512u * 1024u;
+constexpr uint32_t kDiagMaxPerHook = 8; /* bounded per-submission diagnostics */
+constexpr uint32_t kDiagEarlyScans = 2;
+constexpr uint32_t kMaxHookAttempts = 12; /* 5 s apart: one minute of retries */
 constexpr uint64_t kHookMin = prefbar::bc_trampoline::kEntryPatchBytes;
 using CaptureSlot = prefbar::bc_trampoline::CaptureSlot;
 constexpr size_t kCaptureSlotBytes = sizeof(CaptureSlot);
-constexpr size_t kTextReserveBytes = 0x300;
+constexpr size_t kMaxHooks = 4;
+/* 192-byte trampoline body + at most 27 bytes of replayed prologue, rounded
+ * up to 16: every hook fits in one 224-byte text slot. */
+constexpr size_t kTextPerHook = 0xE0;
+constexpr size_t kTextReserveBytes = 0x300; /* single-hook reserve + slack */
 
 struct HookTarget {
     const char* nid;
@@ -51,20 +58,26 @@ struct HookTarget {
     const char* resolve_key;
     const char* installed_key;
     const char* failed_key;
+    const char* missing_key;
 };
 
-/* Prefer the flip variants, matching OnionHEN's known BC hook order. Only
- * one entry point is installed; multiple independent writers are unnecessary. */
+/* Prefer the flip variants, matching OnionHEN's known BC hook order. */
 constexpr HookTarget kTargets[] = {
     {"Ga6r7H6Y0RI", 2, "render.bc.resolve.flip_workload",
-     "render.bc.hook.flip_workload", "render.bc.hook_fail.flip_workload"},
+     "render.bc.hook.flip_workload", "render.bc.hook_fail.flip_workload",
+     "render.bc.missing.flip_workload"},
     {"xbxNatawohc", 0, "render.bc.resolve.flip",
-     "render.bc.hook.flip", "render.bc.hook_fail.flip"},
+     "render.bc.hook.flip", "render.bc.hook_fail.flip",
+     "render.bc.missing.flip"},
     {"jRcI8VcgTz4", 3, "render.bc.resolve.submit_workload",
-     "render.bc.hook.submit_workload", "render.bc.hook_fail.submit_workload"},
+     "render.bc.hook.submit_workload", "render.bc.hook_fail.submit_workload",
+     "render.bc.missing.submit_workload"},
     {"zwY0YV91TTI", 1, "render.bc.resolve.submit",
-     "render.bc.hook.submit", "render.bc.hook_fail.submit"},
+     "render.bc.hook.submit", "render.bc.hook_fail.submit",
+     "render.bc.missing.submit"},
 };
+constexpr uint32_t kTargetCount =
+    static_cast<uint32_t>(sizeof(kTargets) / sizeof(kTargets[0]));
 
 struct HookFailure {
     const char* stage = "unknown";
@@ -92,16 +105,25 @@ struct Hook {
 struct State {
     pid_t pid = -1;
     bool gnm_present = false;
-    bool attempted = false;
     bool alloc_ready = false;
+    uint32_t alloc_hook_capacity = 0;
     int installed = 0;
     bool capture_seen = false;
     uint64_t text_next = 0;
     uint64_t text_end = 0;
     uint64_t data_next = 0;
     uint64_t data_end = 0;
-    uint64_t next_attempt_ns = 0;
+    uint64_t next_hook_retry_ns = 0;
     Hook hooks[4];
+    uint32_t hook_pending_mask = (1u << kTargetCount) - 1u;
+    uint32_t hook_attempts = 0;
+    int ready_logged = -1;
+    pm4::SceneWindow window{12ULL * kSecond, 2};
+    uint32_t diag_scans[kMaxHooks] = {};
+    uint32_t diag_signature[kMaxHooks] = {};
+    bool diag_have_signature[kMaxHooks] = {};
+    bool diag_z_seen[kMaxHooks] = {};
+    bool diag_pick_seen[kMaxHooks] = {};
     bool have_pick = false;
     uint16_t pick_w = 0;
     uint16_t pick_h = 0;
@@ -194,11 +216,25 @@ bool find_free_region(prefbar::dmap::Context& ctx,
                     if (is_unused_fill(contents + offset, need, executable)) {
                         const int prot = kernel_get_vmem_protection(
                             ctx.pid, static_cast<intptr_t>(candidate), need);
+                        /* The trampoline page is mprotect'ed as a whole, so an
+                         * executable allocation must sit in a page fully inside
+                         * the section. A candidate at a mid-page section end
+                         * would make the page query/mprotect fail even though
+                         * the bytes themselves are mapped. */
+                        const uint64_t first_page =
+                            candidate & ~0xFFFULL;
+                        const uint64_t last_page =
+                            (candidate + need - 1ULL) & ~0xFFFULL;
+                        const bool page_contained =
+                            !executable ||
+                            (first_page >= section.start &&
+                             section_end >= 0x1000ULL &&
+                             last_page <= section_end - 0x1000ULL);
                         const bool permissions_ok =
                             prot >= 0 && (prot & PROT_READ) != 0 &&
                             (executable ? (prot & PROT_EXEC) != 0
                                         : (prot & PROT_WRITE) != 0);
-                        if (permissions_ok) {
+                        if (permissions_ok && page_contained) {
                             out->begin = candidate;
                             out->end = candidate + need;
                             return true;
@@ -219,7 +255,8 @@ bool find_free_region(prefbar::dmap::Context& ctx,
 }
 
 bool setup_allocator_for_module(prefbar::dmap::Context& ctx,
-                                const prefbar::bc_rtld::Module& module) {
+                                const prefbar::bc_rtld::Module& module,
+                                size_t text_need, size_t data_need) {
     const auto* text = find_section(module, prefbar::bc_rtld::kSectionText,
                                    prefbar::bc_rtld::kSectionXoText);
     const auto* data = find_section(module, prefbar::bc_rtld::kSectionData);
@@ -228,8 +265,8 @@ bool setup_allocator_for_module(prefbar::dmap::Context& ctx,
 
     Region text_region{};
     Region data_region{};
-    if (!find_free_region(ctx, *text, kTextReserveBytes, true, &text_region) ||
-        !find_free_region(ctx, *data, kCaptureSlotBytes, false, &data_region))
+    if (!find_free_region(ctx, *text, text_need, true, &text_region) ||
+        !find_free_region(ctx, *data, data_need, false, &data_region))
         return false;
 
     if (text_region.begin < data_region.end &&
@@ -247,15 +284,38 @@ bool setup_allocator_for_module(prefbar::dmap::Context& ctx,
 bool setup_allocators(prefbar::dmap::Context& ctx,
                       const prefbar::bc_rtld::Module& process_image,
                       const prefbar::bc_rtld::Module& gnm_module) {
-    if (setup_allocator_for_module(ctx, process_image)) {
-        prefbar_debug_event(3, "render.bc.alloc.process_image",
-                            "using runtime image text/data tails");
-        return true;
+    /* Try the largest hook count first and shrink until a section tail with
+     * fully contained executable pages is found. This keeps all four submit
+     * entry points when possible and still installs three/two/one otherwise. */
+    for (uint32_t hooks = static_cast<uint32_t>(kMaxHooks); hooks >= 1;
+         --hooks) {
+        const size_t text_bytes =
+            hooks == 1 ? kTextReserveBytes : kTextPerHook * hooks;
+        const size_t data_bytes = kCaptureSlotBytes * hooks;
+        if (setup_allocator_for_module(ctx, process_image, text_bytes,
+                                       data_bytes)) {
+            g_state.alloc_hook_capacity = hooks;
+            prefbar_debug_event(
+                3, "render.bc.alloc.process_image",
+                "using runtime image text/data tails (%u hook slot(s))",
+                static_cast<unsigned>(hooks));
+            return true;
+        }
     }
-    if (setup_allocator_for_module(ctx, gnm_module)) {
-        prefbar_debug_event(3, "render.bc.alloc.gnm",
-                            "using GNM runtime text/data tails");
-        return true;
+    for (uint32_t hooks = static_cast<uint32_t>(kMaxHooks); hooks >= 1;
+         --hooks) {
+        const size_t text_bytes =
+            hooks == 1 ? kTextReserveBytes : kTextPerHook * hooks;
+        const size_t data_bytes = kCaptureSlotBytes * hooks;
+        if (setup_allocator_for_module(ctx, gnm_module, text_bytes,
+                                       data_bytes)) {
+            g_state.alloc_hook_capacity = hooks;
+            prefbar_debug_event(
+                3, "render.bc.alloc.gnm",
+                "using GNM runtime text/data tails (%u hook slot(s))",
+                static_cast<unsigned>(hooks));
+            return true;
+        }
     }
     prefbar_debug_event(2, "render.bc.alloc.none",
                         "no mapped zero-fill text and writable data section tails");
@@ -361,15 +421,19 @@ bool install_hook(prefbar::dmap::Context& ctx, uint64_t fn, uint32_t kind,
         ctx.pid, static_cast<intptr_t>(tramp_page), 0x1000);
     const int fn_prot = kernel_get_vmem_protection(
         ctx.pid, static_cast<intptr_t>(fn_page), 0x1000);
+    /* Capture storage is written through the kernel DMAP copyin path, not by
+     * user-mode stores, so only its mapped range matters (the allocator already
+     * verified it through dmap). Querying the whole page used to fail when the
+     * section tail ended mid-page, rejecting an otherwise valid hook. */
     const int slot_prot = kernel_get_vmem_protection(
-        ctx.pid, static_cast<intptr_t>(slot_page), 0x1000);
-    if (tramp_prot < 0 || fn_prot < 0 || slot_prot < 0 ||
+        ctx.pid, static_cast<intptr_t>(slot),
+        static_cast<size_t>(kCaptureSlotBytes));
+    if (tramp_prot < 0 || fn_prot < 0 ||
         (tramp_prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC) ||
         /* GNM entry pages may be execute-only. Reads/writes go through the
          * kernel dmap path; only instruction-fetch permission is required
          * here because the page is temporarily changed to RWX below. */
-        (fn_prot & PROT_EXEC) == 0 ||
-        (slot_prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE)) {
+        (fn_prot & PROT_EXEC) == 0) {
         fail("page-protection", fn_page, 0, hook_len);
         if (failure) {
             failure->tramp_prot = tramp_prot;
@@ -543,38 +607,97 @@ bool setup_hooks(prefbar::dmap::Context& ctx) {
         prefbar_debug_event(4, "render.bc.gnm.base", "GNM map base=0x%llx",
                             static_cast<unsigned long long>(base));
 
-    prefbar::bc_rtld::Module process_image{};
-    prefbar::bc_rtld::Module gnm_module{};
-    if (!prefbar::bc_rtld::find_modules(ctx.pid, handle, &process_image,
-                                        &gnm_module)) {
-        prefbar_debug_event(2, "render.bc.rtld",
-                            "runtime module metadata unavailable or incomplete");
-        return false;
+    if (!g_state.alloc_ready) {
+        prefbar::bc_rtld::Module process_image{};
+        prefbar::bc_rtld::Module gnm_module{};
+        if (!prefbar::bc_rtld::find_modules(ctx.pid, handle, &process_image,
+                                            &gnm_module)) {
+            prefbar_debug_event(2, "render.bc.rtld",
+                                "runtime module metadata unavailable or incomplete");
+            return false;
+        }
+        prefbar_debug_event(4, "render.bc.rtld",
+                            "runtime sections: image=%zu GNM=%zu",
+                            process_image.section_count,
+                            gnm_module.section_count);
+
+        if (!setup_allocators(ctx, process_image, gnm_module))
+            return false;
     }
-    prefbar_debug_event(4, "render.bc.rtld",
-                        "runtime sections: image=%zu GNM=%zu",
-                        process_image.section_count, gnm_module.section_count);
 
-    if (!setup_allocators(ctx, process_image, gnm_module))
-        return false;
-
-    int installed = 0;
-    for (const HookTarget& target : kTargets) {
+    int installed = g_state.installed;
+    const int capacity = static_cast<int>(g_state.alloc_hook_capacity);
+    /* When the section tail cannot hold all four trampolines, keep coverage of
+     * both the flip and submit families instead of blindly taking the first N
+     * targets. A flip-only set misses titles (CUSA00093) whose scene is
+     * submitted through sceGnmSubmitCommandBuffers. */
+    static constexpr size_t kOrderAll[] = {0, 1, 2, 3};
+    static constexpr size_t kOrderThree[] = {0, 1, 3, 2};
+    static constexpr size_t kOrderTwo[] = {1, 3, 0, 2};
+    static constexpr size_t kOrderOne[] = {1, 3, 0, 2};
+    const size_t* order = kOrderAll;
+    size_t order_count = sizeof(kOrderAll) / sizeof(kOrderAll[0]);
+    switch (capacity) {
+    case 3:
+        order = kOrderThree;
+        break;
+    case 2:
+        order = kOrderTwo;
+        break;
+    case 1:
+        order = kOrderOne;
+        break;
+    default:
+        break;
+    }
+    for (size_t position = 0; position < order_count; ++position) {
+        if (installed >= capacity)
+            break;
+        const uint32_t target_index = static_cast<uint32_t>(order[position]);
+        const uint32_t target_bit = 1u << target_index;
+        if ((g_state.hook_pending_mask & target_bit) == 0)
+            continue;
+        const HookTarget& target = kTargets[target_index];
         const intptr_t fn =
             kernel_dynlib_resolve(ctx.pid, handle, target.nid);
         prefbar_debug_event(4, target.resolve_key, "%s -> 0x%llx",
                             target.nid, static_cast<unsigned long long>(fn));
-        if (fn <= 0)
+        if (fn <= 0) {
+            /* Keep the bit pending; a later retry may find the export. */
+            prefbar_debug_event(4, target.missing_key,
+                                "GNM export %s is not resolvable in this process",
+                                target.nid);
             continue;
+        }
+
+        /* Aliased exports and functions closer than the entry patch length
+         * would otherwise be patched twice or overlap. */
+        bool duplicate = false;
+        for (int i = 0; i < installed; ++i) {
+            const uint64_t other = g_state.hooks[i].fn;
+            const uint64_t candidate = static_cast<uint64_t>(fn);
+            const uint64_t span = prefbar::bc_trampoline::kEntryPatchBytes;
+            if (other == candidate ||
+                (other < candidate + span && candidate < other + span)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            prefbar_debug_event(4, "render.bc.hook.duplicate",
+                                "GNM hook %s aliases an installed entry",
+                                target.nid);
+            g_state.hook_pending_mask &= ~target_bit;
+            continue;
+        }
 
         Hook hook{};
         HookFailure failure{};
         if (install_hook(ctx, static_cast<uint64_t>(fn), target.kind, &hook,
                          &failure)) {
-            for (Hook& existing : g_state.hooks)
-                existing = Hook{};
-            g_state.hooks[0] = hook;
-            installed = 1;
+            g_state.hooks[installed] = hook;
+            ++installed;
+            g_state.hook_pending_mask &= ~target_bit;
             prefbar_debug_event(
                 3, target.installed_key,
                 "GNM hook %s fn=0x%llx tramp=0x%llx slot=0x%llx len=%u",
@@ -582,8 +705,10 @@ bool setup_hooks(prefbar::dmap::Context& ctx) {
                 static_cast<unsigned long long>(hook.tramp),
                 static_cast<unsigned long long>(hook.slot),
                 static_cast<unsigned>(hook.hook_len));
-            break;
+            continue;
         }
+        /* A deterministic install failure should not be retried every tick. */
+        g_state.hook_pending_mask &= ~target_bit;
         prefbar_debug_event(
             2, target.failed_key,
             "GNM hook %s failed stage=%s addr=0x%llx detail=0x%llx "
@@ -604,12 +729,15 @@ bool setup_hooks(prefbar::dmap::Context& ctx) {
             failure.prologue[15]);
     }
 
-    if (installed == 0)
-        prefbar_debug_event(2, "render.bc.hook.none",
-                            "no supported GNM submit entry point installed");
-    else
-        prefbar_debug_event(3, "render.bc.ready",
-                            "one GNM submit hook active");
+    if (installed != g_state.ready_logged) {
+        g_state.ready_logged = installed;
+        if (installed == 0)
+            prefbar_debug_event(2, "render.bc.hook.none",
+                                "no supported GNM submit entry point installed");
+        else
+            prefbar_debug_event(3, "render.bc.ready",
+                                "%d GNM submit hook(s) active", installed);
+    }
     g_state.installed = installed;
     return installed > 0;
 }
@@ -651,7 +779,192 @@ bool read_capture(prefbar::dmap::Context& ctx, CaptureSlot* out,
     return false;
 }
 
-bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
+void diag_event(size_t hook_index, uint32_t scan, const char* kind,
+                const char* text) {
+    char key[56];
+    std::snprintf(key, sizeof(key), "render.bc.pm4.%u.%u.%s",
+                  static_cast<unsigned>(hook_index),
+                  static_cast<unsigned>(scan), kind);
+    prefbar_debug_event(3, key, "%s", text);
+}
+
+/* Bounded aggregate diagnostics for the first few captures of each installed
+ * hook. Never logs one line per draw: counters, the highest-voted candidates
+ * with their selection verdict, the depth-target histogram, the top PM4 opcodes
+ * and the final choice. The hook/scan index is part of the key so the
+ * debug-event cooldown cannot hide a later stage. */
+void log_pm4_diagnostics(const pm4::ScanResult& result,
+                         const pm4::ScanSelection& selection, uint32_t dcb_count,
+                         uint16_t out_w, uint16_t out_h, size_t hook_index,
+                         uint32_t scan) {
+    char msg[300];
+
+    std::snprintf(
+        msg, sizeof(msg),
+        "out=%ux%u dcb=%u roots=%u rej=%u rsync=%u dw=%u draws=%u regs=%u "
+        "ib=%u chain=%u depth=%u zinfo=%u zsize=%u dz=%08x ds=%08x "
+        "color=%u/%u scr=%u vp=%u",
+        static_cast<unsigned>(out_w), static_cast<unsigned>(out_h),
+        static_cast<unsigned>(dcb_count),
+        static_cast<unsigned>(result.roots_ok),
+        static_cast<unsigned>(result.roots_rejected),
+        static_cast<unsigned>(result.roots_resynced),
+        static_cast<unsigned>(result.dwords_walked),
+        static_cast<unsigned>(result.draws),
+        static_cast<unsigned>(result.reg_writes),
+        static_cast<unsigned>(result.ib_follows),
+        static_cast<unsigned>(result.ib_chains),
+        static_cast<unsigned>(result.depth_draws),
+        static_cast<unsigned>(result.db_z_writes),
+        static_cast<unsigned>(result.db_depth_size_writes),
+        static_cast<unsigned>(result.last_draw_db_z_info),
+        static_cast<unsigned>(result.last_draw_db_depth_size),
+        static_cast<unsigned>(result.color_draws),
+        result.color_state_seen ? 1u : 0u,
+        static_cast<unsigned>(result.scissor_draws),
+        static_cast<unsigned>(result.vport_draws));
+    diag_event(hook_index, scan, "sum", msg);
+
+    size_t len = 0;
+    uint32_t shown = 0;
+    msg[0] = '\0';
+    for (const pm4::VoteEntry& vote : result.votes) {
+        if (shown == 4 || len + 1 >= sizeof(msg))
+            break;
+        const pm4::CandidateStatus status =
+            pm4::evaluate_vote(vote, result, out_w, out_h);
+        const int n = std::snprintf(
+            msg + len, sizeof(msg) - len,
+            "%s%ux%u/s%u/n%u/d%ux%u/c%u:%s", shown ? "; " : "",
+            static_cast<unsigned>(vote.w), static_cast<unsigned>(vote.h),
+            static_cast<unsigned>(vote.src),
+            static_cast<unsigned>(vote.count),
+            static_cast<unsigned>(vote.depth_w),
+            static_cast<unsigned>(vote.depth_h), vote.color ? 1u : 0u,
+            pm4::candidate_status_name(status));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(msg) - len)
+            break;
+        len += static_cast<size_t>(n);
+        ++shown;
+    }
+    if (shown)
+        diag_event(hook_index, scan, "votes", msg);
+
+    len = 0;
+    shown = 0;
+    msg[0] = '\0';
+    for (const pm4::DepthVote& vote : result.depth_votes) {
+        if (shown == 4 || len + 1 >= sizeof(msg))
+            break;
+        const int n = std::snprintf(
+            msg + len, sizeof(msg) - len, "%s%ux%u/n%u", shown ? "; " : "",
+            static_cast<unsigned>(vote.padded_w),
+            static_cast<unsigned>(vote.padded_h),
+            static_cast<unsigned>(vote.count));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(msg) - len)
+            break;
+        len += static_cast<size_t>(n);
+        ++shown;
+    }
+    if (shown)
+        diag_event(hook_index, scan, "depth", msg);
+
+    uint32_t top_op[4] = {};
+    uint32_t top_count[4] = {};
+    for (uint32_t op = 1; op < 256; ++op) {
+        const uint32_t count = result.op_hist[op];
+        if (count == 0)
+            continue;
+        size_t slot = 4;
+        for (size_t i = 0; i < 4; ++i) {
+            if (count > top_count[i]) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == 4)
+            continue;
+        for (size_t i = 3; i > slot; --i) {
+            top_count[i] = top_count[i - 1];
+            top_op[i] = top_op[i - 1];
+        }
+        top_count[slot] = count;
+        top_op[slot] = op;
+    }
+    len = 0;
+    shown = 0;
+    msg[0] = '\0';
+    for (size_t i = 0; i < 4; ++i) {
+        if (top_count[i] == 0 || len + 1 >= sizeof(msg))
+            break;
+        const int n = std::snprintf(
+            msg + len, sizeof(msg) - len, "%s%02x:%u", shown ? " " : "",
+            static_cast<unsigned>(top_op[i]),
+            static_cast<unsigned>(top_count[i]));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(msg) - len)
+            break;
+        len += static_cast<size_t>(n);
+        ++shown;
+    }
+    if (shown)
+        diag_event(hook_index, scan, "ops", msg);
+
+    if (selection.found) {
+        std::snprintf(msg, sizeof(msg),
+                      "pick=%ux%u src=%u n=%u depth=%ux%u color=%u",
+                      static_cast<unsigned>(selection.w),
+                      static_cast<unsigned>(selection.h),
+                      static_cast<unsigned>(selection.src),
+                      static_cast<unsigned>(selection.votes),
+                      static_cast<unsigned>(selection.depth_w),
+                      static_cast<unsigned>(selection.depth_h),
+                      selection.color ? 1u : 0u);
+    } else {
+        std::snprintf(msg, sizeof(msg), "pick=none top=%ux%u:%s",
+                      static_cast<unsigned>(selection.w),
+                      static_cast<unsigned>(selection.h),
+                      pm4::candidate_status_name(selection.status));
+    }
+    diag_event(hook_index, scan, "pick", msg);
+}
+
+/* Coarse pass-shape fingerprint. Frame-to-frame draw counts change constantly,
+ * so the signature uses presence flags and the top vote extents rather than
+ * raw counts. A new shape (for example the first large scene submit after a
+ * menu) changes the signature and gets one diagnostic block. */
+uint32_t pm4_signature(const pm4::ScanResult& result) {
+    uint32_t hash = 2166136261u;
+    auto mix = [&hash](uint32_t value) {
+        hash ^= value;
+        hash *= 16777619u;
+    };
+    mix(result.roots_ok);
+    mix(result.draws != 0 ? 1u : 0u);
+    mix(result.depth_draws != 0 ? 1u : 0u);
+    mix(result.db_z_writes != 0 ? 1u : 0u);
+    mix(result.db_depth_size_writes != 0 ? 1u : 0u);
+    mix(result.color_draws != 0 ? 1u : 0u);
+    mix(result.scissor_draws != 0 ? 1u : 0u);
+    mix(result.vport_draws != 0 ? 1u : 0u);
+    mix(result.last_draw_db_z_info);
+    mix(result.last_draw_db_depth_size);
+    uint32_t shown = 0;
+    for (const pm4::VoteEntry& vote : result.votes) {
+        if (shown >= 4)
+            break;
+        mix(vote.w);
+        mix(vote.h);
+        mix(vote.src);
+        mix(vote.depth_w);
+        mix(vote.depth_h);
+        mix(vote.color ? 1u : 0u);
+        ++shown;
+    }
+    return hash;
+}
+
+bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap,
+                  size_t hook_index) {
     const uint32_t count = cap.count;
     if (count == 0 || count > kMaxDcbs)
         return false;
@@ -705,31 +1018,73 @@ bool scan_capture(prefbar::dmap::Context& ctx, const CaptureSlot& cap) {
         return false;
 
     scanner.finish();
-    uint16_t best_w = 0, best_h = 0;
-    if (!result.valid_pm4 || result.draws == 0 ||
-        !pm4::pick_depth_mode(result, &best_w, &best_h))
+
+    uint16_t output_w = 0, output_h = 0, output_hz = 0;
+    int have_hz = 0;
+    (void)prefbar_video_out_get(&output_w, &output_h, &output_hz, &have_hz);
+
+    pm4::ScanSelection selection{};
+    if (result.valid_pm4 && result.draws > 0)
+        (void)pm4::select_scene_mode(result, output_w, output_h, &selection);
+
+    if (hook_index < kMaxHooks) {
+        const uint32_t signature = pm4_signature(result);
+        const bool have_signature =
+            g_state.diag_have_signature[hook_index];
+        const bool changed =
+            !have_signature ||
+            signature != g_state.diag_signature[hook_index];
+        const bool first_depth =
+            result.db_z_writes != 0 && !g_state.diag_z_seen[hook_index];
+        const bool first_pick =
+            selection.found && !g_state.diag_pick_seen[hook_index];
+        const bool early =
+            g_state.diag_scans[hook_index] < kDiagEarlyScans;
+        const bool exhausted =
+            g_state.diag_scans[hook_index] >= kDiagMaxPerHook;
+        /* The first confirmed pick always gets one block, even after the
+         * per-hook cap, so the winning scan is never invisible. */
+        const bool first_pick_log =
+            selection.found && !g_state.diag_pick_seen[hook_index];
+        if (((early || first_depth || changed) && !exhausted) ||
+            first_pick_log) {
+            log_pm4_diagnostics(result, selection, count, output_w, output_h,
+                                hook_index,
+                                g_state.diag_scans[hook_index]);
+            ++g_state.diag_scans[hook_index];
+            g_state.diag_signature[hook_index] = signature;
+            g_state.diag_have_signature[hook_index] = true;
+        }
+        g_state.diag_z_seen[hook_index] =
+            g_state.diag_z_seen[hook_index] || result.db_z_writes != 0;
+        g_state.diag_pick_seen[hook_index] =
+            g_state.diag_pick_seen[hook_index] || selection.found;
+    }
+
+    if (!selection.found)
         return false;
 
     const uint64_t now = monotonic_ns();
-    const uint32_t area = static_cast<uint32_t>(best_w) * best_h;
-    const uint32_t held_area = static_cast<uint32_t>(g_state.pick_w) *
-                               g_state.pick_h;
-    if (!g_state.have_pick || area >= held_area ||
-        now - g_state.pick_ns >= kHoldNs) {
-        if (!g_state.have_pick || best_w != g_state.pick_w ||
-            best_h != g_state.pick_h) {
-            prefbar_debug_event(3, "render.bc.pick",
-                                "BC render candidate: %ux%u (draws=%u)",
-                                static_cast<unsigned>(best_w),
-                                static_cast<unsigned>(best_h),
-                                static_cast<unsigned>(result.draws));
-        }
-        g_state.pick_w = best_w;
-        g_state.pick_h = best_h;
-        g_state.pick_ns = now;
-        g_state.have_pick = true;
+    g_state.window.add(selection, now);
+
+    uint16_t best_w = 0, best_h = 0;
+    if (!g_state.window.pick(now, &best_w, &best_h))
+        return false;
+
+    if (!g_state.have_pick || best_w != g_state.pick_w ||
+        best_h != g_state.pick_h) {
+        prefbar_debug_event(3, "render.bc.pick",
+                            "BC render candidate: %ux%u (votes=%u, hook=%u, confirmed)",
+                            static_cast<unsigned>(best_w),
+                            static_cast<unsigned>(best_h),
+                            static_cast<unsigned>(selection.votes),
+                            static_cast<unsigned>(hook_index));
     }
-    return g_state.have_pick;
+    g_state.pick_w = best_w;
+    g_state.pick_h = best_h;
+    g_state.pick_ns = now;
+    g_state.have_pick = true;
+    return true;
 }
 
 } // namespace
@@ -754,9 +1109,15 @@ extern "C" int prefbar_render_resolution_bc_sample(int pid, uint16_t* width,
     }
 
     const uint64_t attempt_time = monotonic_ns();
-    if (!g_state.attempted && attempt_time >= g_state.next_attempt_ns) {
-        g_state.next_attempt_ns = attempt_time + 5ULL * kSecond;
-        g_state.attempted = setup_hooks(ctx);
+    const bool need_more_hooks =
+        !g_state.alloc_ready ||
+        g_state.installed < static_cast<int>(g_state.alloc_hook_capacity);
+    if (g_state.hook_pending_mask != 0 && need_more_hooks &&
+        g_state.hook_attempts < kMaxHookAttempts &&
+        attempt_time >= g_state.next_hook_retry_ns) {
+        g_state.next_hook_retry_ns = attempt_time + 5ULL * kSecond;
+        ++g_state.hook_attempts;
+        (void)setup_hooks(ctx);
     }
 
     for (size_t i = 0; i < sizeof(g_state.hooks) / sizeof(g_state.hooks[0]);
@@ -768,10 +1129,21 @@ extern "C" int prefbar_render_resolution_bc_sample(int pid, uint16_t* width,
             continue;
         g_state.hooks[i].last_gen = cap.generation;
         g_state.capture_seen = true;
-        if (scan_capture(ctx, cap)) {
+        if (scan_capture(ctx, cap, i)) {
             picked = 1;
             break;
         }
+    }
+
+    /* No new submission this tick: keep publishing the last confirmed
+     * candidate for the rest of this game session. Some titles submit the
+     * depth-bearing scene only rarely (Driveclub submits it once around load
+     * completion), while the per-frame flip path explicitly disables depth.
+     * Expiring the value after a few seconds made RENDER appear briefly and
+     * then vanish. A newly confirmed size still replaces it, and a PID change
+     * resets the held value. */
+    if (!picked && g_state.have_pick) {
+        picked = 1;
     }
 
     if (picked) {

@@ -83,9 +83,22 @@ inline constexpr uint32_t kRegVportXScale = 0x10F;    /* PA_CL_VPORT_XSCALE */
 inline constexpr uint32_t kRegVportYScale = 0x111;    /* PA_CL_VPORT_YSCALE */
 inline constexpr uint32_t kRegDbZInfo = 0x10;           /* DB_Z_INFO */
 inline constexpr uint32_t kRegDbDepthSize = 0x16;       /* DB_DEPTH_SIZE */
+inline constexpr uint32_t kRegCbColor0Info = 0x31C;     /* CB_COLOR0_INFO */
+inline constexpr uint32_t kDbZFormatMask = 0x3u;        /* FORMAT[1:0], 0 = invalid */
+inline constexpr uint32_t kDbZFormat32Float = 0x3u;     /* V_028040_Z_32_FLOAT */
 inline constexpr uint32_t kDbTileSurfaceEnable = 1u << 29;
+inline constexpr uint32_t kCbColorFormatMask = 0x7Cu; /* FORMAT[6:2], 0 = invalid */
 inline constexpr uint32_t kDbDepthTileMaxMask = 0x7FFu;
 inline constexpr uint32_t kDbDepthHeightTileMaxShift = 11;
+/* DB_DEPTH_SIZE describes the allocated depth surface, which engines commonly
+ * align up to a 256-pixel boundary. The drawable extent (scissor/viewport) can
+ * therefore be up to one alignment step smaller than the depth target. */
+inline constexpr uint32_t kDepthAlignmentSlack = 256u;
+/* PA_SC_SCREEN_SCISSOR_BR is the exclusive bottom-right corner: a scissor set
+ * to (0,0)-(1920,1080) covers x in [0,1920), y in [0,1080). The GNM builder
+ * (sceGnmDrawCmdSetScreenScissor) likewise accepts right/bottom up to 16384,
+ * one past the largest 16384-pixel extent. Both corners are signed 16-bit
+ * fields; left/top may be negative for off-screen windows. */
 
 /* ---- scan results ------------------------------------------------------- */
 
@@ -96,6 +109,7 @@ struct VoteEntry {
   uint8_t src = 0; /* 1 = screen scissor, 2 = viewport scale */
   uint16_t depth_w = 0;
   uint16_t depth_h = 0;
+  bool color = false; /* a valid CB_COLOR0 target was bound at the draw */
 };
 
 struct DepthVote {
@@ -117,11 +131,27 @@ struct ScanConfig {
 struct ScanResult {
   bool valid_pm4 = false; /* at least one root buffer parsed as PM4 */
   uint32_t roots_ok = 0;  /* root buffers that parsed as PM4 */
+  uint32_t roots_rejected = 0; /* roots with no plausible PM4 start */
+  uint32_t roots_resynced = 0; /* roots that needed a type-3 prefix skip */
   uint32_t dwords_walked = 0;
   uint32_t draws = 0;
   uint32_t reg_writes = 0;
   uint32_t ib_follows = 0;
   uint32_t ib_chains = 0;    /* INDIRECT_BUFFER with the CHAIN bit */
+  uint32_t scissor_draws = 0; /* draws with a usable TL/BR scissor extent */
+  uint32_t vport_draws = 0;   /* draws with usable viewport X/Y scales */
+  uint32_t depth_draws = 0;   /* draws with an active depth surface */
+  uint32_t color_draws = 0;   /* draws with a valid color target bound */
+  uint32_t db_z_writes = 0;   /* DB_Z_INFO context-register writes */
+  uint32_t db_depth_size_writes = 0; /* DB_DEPTH_SIZE writes */
+  /* Register values in effect at the most recent draw. Lets diagnostics show
+   * whether depth was disabled (format 0) or simply not programmed yet. */
+  uint32_t last_draw_db_z_info = 0;
+  uint32_t last_draw_db_depth_size = 0;
+  /* True once CB_COLOR0_INFO has been written at any point. When false the
+   * stream never exposed color-target state (for example because the state was
+   * set before the hook was installed), so selection must not require it. */
+  bool color_state_seen = false;
   uint32_t op_hist[256] = {}; /* type-3 opcode counts (calibration log) */
   std::vector<VoteEntry> votes; /* most voted first after finish() */
   std::vector<DepthVote> depth_votes; /* active PS4 DB_DEPTH_SIZE extents */
@@ -182,12 +212,25 @@ inline void find_ibs(const uint32_t *buf, uint32_t n, std::vector<IbRef> &out,
 
 namespace detail {
 
-inline uint16_t clamp_u16(int32_t v) {
-  if (v < 0)
-    return 0;
-  if (v > 0xFFFF)
-    return 0xFFFF;
-  return static_cast<uint16_t>(v);
+/* Signed 16-bit register field (screen-scissor corners are signed). */
+inline int32_t sext16(uint32_t value) {
+  const uint32_t field = value & 0xFFFFu;
+  return (field & 0x8000u) ? static_cast<int32_t>(field) - 0x10000
+                           : static_cast<int32_t>(field);
+}
+
+/* Exclusive BR corner minus TL corner. Returns false for empty, inverted or
+ * implausibly large extents so an incomplete register snapshot cannot vote. */
+inline bool scissor_extent(int32_t tl_x, int32_t tl_y, int32_t br_x,
+                           int32_t br_y, uint16_t *w, uint16_t *h) {
+  const int32_t extent_w = br_x - tl_x;
+  const int32_t extent_h = br_y - tl_y;
+  if (!w || !h || extent_w <= 0 || extent_h <= 0 || extent_w > 16384 ||
+      extent_h > 16384)
+    return false;
+  *w = static_cast<uint16_t>(extent_w);
+  *h = static_cast<uint16_t>(extent_h);
+  return true;
 }
 
 inline uint16_t scale_to_extent(uint32_t raw_float_bits) {
@@ -244,20 +287,41 @@ private:
     bool have_vp_y = false;
     uint32_t vp_x_bits = 0;
     uint32_t vp_y_bits = 0;
-    bool have_scissor = false;
-    uint16_t sc_w = 0;
-    uint16_t sc_h = 0;
+    bool have_scissor_tl = false;
+    int32_t sc_tl_x = 0;
+    int32_t sc_tl_y = 0;
+    bool have_scissor_br = false;
+    int32_t sc_br_x = 0;
+    int32_t sc_br_y = 0;
+    bool have_color_info = false;
+    uint32_t color_info = 0;
     bool have_db_z_info = false;
     bool have_db_depth_size = false;
     uint32_t db_z_info = 0;
     uint32_t db_depth_size = 0;
   };
 
+  /* TL defaults to (0,0): that is the context-reset value, and a game that
+   * only programs BR still means an origin-0 scissor. */
+  bool scissor_extent(const RegisterState &state, uint16_t *width,
+                      uint16_t *height) const {
+    if (!state.have_scissor_br)
+      return false;
+    return detail::scissor_extent(state.have_scissor_tl ? state.sc_tl_x : 0,
+                                  state.have_scissor_tl ? state.sc_tl_y : 0,
+                                  state.sc_br_x, state.sc_br_y, width, height);
+  }
+
+  bool color_target_active(const RegisterState &state) const {
+    return state.have_color_info &&
+           (state.color_info & kCbColorFormatMask) != 0;
+  }
+
   bool depth_extent(const RegisterState &state, uint16_t *width,
                     uint16_t *height) const {
     if (!width || !height || !state.have_db_z_info ||
         !state.have_db_depth_size ||
-        (state.db_z_info & kDbTileSurfaceEnable) == 0)
+        (state.db_z_info & kDbZFormatMask) == 0)
       return false;
 
     const uint32_t padded_w =
@@ -275,7 +339,7 @@ private:
   }
 
   void record_vote(uint16_t w, uint16_t h, uint8_t src,
-                   const RegisterState &state) {
+                   const RegisterState &state, bool color) {
     if (w == 0 || h == 0)
       return;
 
@@ -284,13 +348,14 @@ private:
 
     for (auto &v : out_.votes) {
       if (v.w == w && v.h == h && v.src == src &&
-          v.depth_w == depth_w && v.depth_h == depth_h) {
+          v.depth_w == depth_w && v.depth_h == depth_h &&
+          v.color == color) {
         ++v.count;
         return;
       }
     }
     if (out_.votes.size() < cfg_.max_votes)
-      out_.votes.push_back(VoteEntry{w, h, 1u, src, depth_w, depth_h});
+      out_.votes.push_back(VoteEntry{w, h, 1u, src, depth_w, depth_h, color});
   }
 
   void record_depth_vote(const RegisterState &state) {
@@ -344,6 +409,18 @@ private:
     return seen >= 2;
   }
 
+  /* Some GNM DCBs begin with type-0/type-1 prefix packets before the first
+   * type-3 command. Search a bounded prefix for a plausible PM4 start instead
+   * of discarding the whole root. Returns UINT32_MAX when none is found. */
+  uint32_t find_pm4_start(uint32_t *buf, uint32_t n) const {
+    const uint32_t limit = n < 64u ? n : 64u;
+    for (uint32_t offset = 0; offset < limit; ++offset) {
+      if (looks_like_pm4(buf + offset, n - offset))
+        return offset;
+    }
+    return UINT32_MAX;
+  }
+
   void walk(uint64_t va, uint32_t size_dwords, uint32_t depth, bool root,
             RegisterState &state) {
     if (depth > cfg_.max_ib_depth)
@@ -362,17 +439,27 @@ private:
       if (size_dwords == 0)
         return;
 
+      uint32_t start_index = 0;
       if (root) {
         root = false;
-        if (!looks_like_pm4(buf.data(), size_dwords))
-          return;
+        if (!looks_like_pm4(buf.data(), size_dwords)) {
+          const uint32_t offset =
+              find_pm4_start(buf.data(), size_dwords);
+          if (offset == UINT32_MAX) {
+            ++out_.roots_rejected;
+            return;
+          }
+          start_index = offset;
+          out_.dwords_walked += offset;
+          ++out_.roots_resynced;
+        }
         out_.valid_pm4 = true;
         ++out_.roots_ok;
       }
 
       uint64_t chain_va = 0;
       uint32_t chain_size = 0;
-      uint32_t i = 0;
+      uint32_t i = start_index;
       while (i < size_dwords) {
         if (out_.dwords_walked >= cfg_.max_dwords)
           return;
@@ -402,18 +489,25 @@ private:
             } else if (reg == kRegVportYScale) {
               state.vp_y_bits = val;
               state.have_vp_y = true;
+            } else if (reg == kRegScreenScissorTl) {
+              state.sc_tl_x = detail::sext16(val);
+              state.sc_tl_y = detail::sext16(val >> 16);
+              state.have_scissor_tl = true;
             } else if (reg == kRegScreenScissorBr) {
-              const int32_t brx = static_cast<int32_t>(val & 0xFFFFu);
-              const int32_t bry = static_cast<int32_t>((val >> 16) & 0xFFFFu);
-              state.sc_w = detail::clamp_u16(brx);
-              state.sc_h = detail::clamp_u16(bry);
-              state.have_scissor = (state.sc_w > 0 && state.sc_h > 0);
+              state.sc_br_x = detail::sext16(val);
+              state.sc_br_y = detail::sext16(val >> 16);
+              state.have_scissor_br = true;
+            } else if (reg == kRegCbColor0Info) {
+              state.color_info = val;
+              state.have_color_info = true;
             } else if (reg == kRegDbZInfo) {
               state.db_z_info = val;
               state.have_db_z_info = true;
+              ++out_.db_z_writes;
             } else if (reg == kRegDbDepthSize) {
               state.db_depth_size = val;
               state.have_db_depth_size = true;
+              ++out_.db_depth_size_writes;
             }
           }
           ++out_.reg_writes;
@@ -434,13 +528,39 @@ private:
           walk(ib_va, ib_size, depth + 1, /*root=*/false, state);
         } else if (is_draw_opcode(op)) {
           ++out_.draws;
-          if (state.have_scissor)
-            record_vote(state.sc_w, state.sc_h, /*src=*/1, state);
+          out_.last_draw_db_z_info =
+              state.have_db_z_info ? state.db_z_info : 0;
+          out_.last_draw_db_depth_size =
+              state.have_db_depth_size ? state.db_depth_size : 0;
+          uint16_t sc_w = 0, sc_h = 0;
+          const bool have_scissor = scissor_extent(state, &sc_w, &sc_h);
+          if (have_scissor)
+            ++out_.scissor_draws;
+
+          uint16_t vp_w = 0, vp_h = 0;
+          bool have_vport = false;
           if (state.have_vp_x && state.have_vp_y) {
-            const uint16_t w = detail::scale_to_extent(state.vp_x_bits);
-            const uint16_t h = detail::scale_to_extent(state.vp_y_bits);
-            record_vote(w, h, /*src=*/2, state);
+            vp_w = detail::scale_to_extent(state.vp_x_bits);
+            vp_h = detail::scale_to_extent(state.vp_y_bits);
+            have_vport = vp_w != 0 && vp_h != 0;
           }
+          if (have_vport)
+            ++out_.vport_draws;
+
+          uint16_t depth_w = 0, depth_h = 0;
+          if (depth_extent(state, &depth_w, &depth_h))
+            ++out_.depth_draws;
+
+          if (state.have_color_info)
+            out_.color_state_seen = true;
+          const bool color = color_target_active(state);
+          if (color)
+            ++out_.color_draws;
+
+          if (have_scissor)
+            record_vote(sc_w, sc_h, /*src=*/1, state, color);
+          if (have_vport)
+            record_vote(vp_w, vp_h, /*src=*/2, state, color);
           record_depth_vote(state);
         }
 
@@ -500,32 +620,288 @@ inline bool pick_mode(const ScanResult &res, uint32_t out_w, uint32_t out_h,
   return true;
 }
 
-/* Select a render vote only when its own draw had an active depth
- * surface with matching padded dimensions. The depth extent is stored in
- * 8-pixel tiles, so it may exceed the unpadded scene extent by 0..7 pixels. */
-inline bool pick_depth_mode(const ScanResult &res, uint16_t *w, uint16_t *h) {
-  if (!w || !h || res.votes.empty() || res.depth_votes.empty())
-    return false;
+/* ---- scene-pass selection ---------------------------------------------- */
 
-  for (uint8_t src : {uint8_t{1}, uint8_t{2}}) {
-    for (const auto &vote : res.votes) {
-      if (vote.src != src || vote.depth_w < vote.w ||
-          vote.depth_h < vote.h)
-        continue;
-      const uint32_t depth_pad_w =
-          static_cast<uint32_t>(vote.depth_w) -
-          static_cast<uint32_t>(vote.w);
-      const uint32_t depth_pad_h =
-          static_cast<uint32_t>(vote.depth_h) -
-          static_cast<uint32_t>(vote.h);
-      if (depth_pad_w <= 7u && depth_pad_h <= 7u) {
-        *w = vote.w;
-        *h = vote.h;
-        return true;
+/* Why a vote was accepted or rejected. Kept small and printable so the first
+ * few hardware scans can log the exact reason a candidate (for example a
+ * 256x256 offscreen pass) did or did not win. */
+enum CandidateStatus : uint8_t {
+  kCandidateAccept = 0,
+  kCandidateNoCandidate,
+  kCandidateZeroExtent,
+  kCandidateNoDepth,
+  kCandidateDepthMismatch,
+  kCandidateNoColor,
+  kCandidateTooSmall,
+  kCandidateTooLarge,
+  kCandidateOddAspect,
+};
+
+inline const char *candidate_status_name(CandidateStatus status) {
+  switch (status) {
+  case kCandidateAccept:
+    return "ok";
+  case kCandidateNoCandidate:
+    return "none";
+  case kCandidateZeroExtent:
+    return "zero";
+  case kCandidateNoDepth:
+    return "no-depth";
+  case kCandidateDepthMismatch:
+    return "depth";
+  case kCandidateNoColor:
+    return "no-color";
+  case kCandidateTooSmall:
+    return "small";
+  case kCandidateTooLarge:
+    return "large";
+  case kCandidateOddAspect:
+    return "aspect";
+  }
+  return "?";
+}
+
+struct ScanSelection {
+  bool found = false;
+  uint16_t w = 0;
+  uint16_t h = 0;
+  uint16_t depth_w = 0;
+  uint16_t depth_h = 0;
+  uint32_t votes = 0;
+  uint8_t src = 0;
+  bool color = false;
+  CandidateStatus status = kCandidateNoCandidate;
+};
+
+/* Relative aspect comparison: |w/ref_w - h/ref_h| <= tolerance_percent. */
+inline bool aspect_matches(uint32_t w, uint32_t h, uint32_t ref_w,
+                           uint32_t ref_h, uint32_t tolerance_percent = 6) {
+  if (ref_w == 0 || ref_h == 0)
+    return false;
+  const int64_t a = static_cast<int64_t>(w) * ref_h;
+  const int64_t b = static_cast<int64_t>(h) * ref_w;
+  const int64_t d = a > b ? a - b : b - a;
+  return d * 100 <= b * tolerance_percent;
+}
+
+/* Evaluate one vote without changing selection state. The rules are ordered so
+ * the first failing rule is the most specific explanation:
+ *
+ *  - the draw must have had an active depth surface whose 8-pixel-tiled extent
+ *    matches the vote (0..7 pixels of padding);
+ *  - if the command stream exposed color-target state at all, the draw must
+ *    also have had a valid CB_COLOR0 target, which rejects depth-only shadow
+ *    passes;
+ *  - both axes must be at least 320x180 and at least 1/4 of the output mode;
+ *  - a candidate may not exceed the output mode;
+ *  - a nonstandard aspect is only accepted when at least one axis is at least
+ *    half the output extent. This keeps a large square or 4:3 scene while
+ *    rejecting small square shadow/reflection targets. */
+inline CandidateStatus evaluate_vote(const VoteEntry &vote,
+                                     const ScanResult &res, uint32_t out_w,
+                                     uint32_t out_h) {
+  if (vote.w == 0 || vote.h == 0)
+    return kCandidateZeroExtent;
+
+  if (vote.depth_w == 0 || vote.depth_h == 0)
+    return kCandidateNoDepth;
+  if (vote.depth_w < vote.w || vote.depth_h < vote.h)
+    return kCandidateDepthMismatch;
+  const uint32_t pad_w =
+      static_cast<uint32_t>(vote.depth_w) - static_cast<uint32_t>(vote.w);
+  const uint32_t pad_h =
+      static_cast<uint32_t>(vote.depth_h) - static_cast<uint32_t>(vote.h);
+  /* The depth surface may be aligned up beyond the drawable extent (for
+   * example 1920x1080 drawn into a 2048x1152 depth allocation). Accept at most
+   * one 256-pixel alignment step per axis, and keep the depth target's aspect
+   * close to the drawable extent so an unrelated shared depth buffer cannot
+   * validate a much smaller pass. */
+  if (pad_w > kDepthAlignmentSlack || pad_h > kDepthAlignmentSlack ||
+      !aspect_matches(vote.depth_w, vote.depth_h, vote.w, vote.h,
+                      /*tolerance_percent=*/10))
+    return kCandidateDepthMismatch;
+
+  if (res.color_state_seen && !vote.color)
+    return kCandidateNoColor;
+
+  const bool have_output = out_w >= 320 && out_h >= 180;
+  const uint32_t ref_w = have_output ? out_w : 1280u;
+  const uint32_t ref_h = have_output ? out_h : 720u;
+
+  if (vote.w < 320 || vote.h < 180)
+    return kCandidateTooSmall;
+  if (static_cast<uint32_t>(vote.w) * 4u < ref_w ||
+      static_cast<uint32_t>(vote.h) * 4u < ref_h)
+    return kCandidateTooSmall;
+
+  if (have_output && (static_cast<uint32_t>(vote.w) > out_w + 8u ||
+                      static_cast<uint32_t>(vote.h) > out_h + 8u))
+    return kCandidateTooLarge;
+
+  if (!aspect_matches(vote.w, vote.h, ref_w, ref_h) &&
+      static_cast<uint32_t>(vote.w) * 2u < ref_w &&
+      static_cast<uint32_t>(vote.h) * 2u < ref_h)
+    return kCandidateOddAspect;
+
+  return kCandidateAccept;
+}
+
+inline uint32_t vote_area(const VoteEntry &vote) {
+  return static_cast<uint32_t>(vote.w) * vote.h;
+}
+
+/* Choose the scene pass: among all votes that pass evaluate_vote(), prefer the
+ * largest extent, then the highest vote count, then a screen-scissor vote over
+ * a viewport vote. Draw count alone can never win: a 321-draw shadow pass loses
+ * to a larger plausible scene pass. */
+inline bool select_scene_mode(const ScanResult &res, uint32_t out_w,
+                              uint32_t out_h, ScanSelection *selection) {
+  if (!selection)
+    return false;
+  *selection = ScanSelection{};
+
+  const VoteEntry *best = nullptr;
+  for (const VoteEntry &vote : res.votes) {
+    if (evaluate_vote(vote, res, out_w, out_h) != kCandidateAccept)
+      continue;
+    if (!best) {
+      best = &vote;
+      continue;
+    }
+    const uint32_t area = vote_area(vote);
+    const uint32_t best_area = vote_area(*best);
+    if (area > best_area ||
+        (area == best_area && vote.count > best->count) ||
+        (area == best_area && vote.count == best->count &&
+         vote.src < best->src))
+      best = &vote;
+  }
+
+  if (!best) {
+    if (!res.votes.empty()) {
+      /* Keep the highest-voted candidate's details visible so diagnostics can
+       * explain why the scan it would have won was rejected. */
+      const VoteEntry &top = res.votes.front();
+      selection->w = top.w;
+      selection->h = top.h;
+      selection->depth_w = top.depth_w;
+      selection->depth_h = top.depth_h;
+      selection->votes = top.count;
+      selection->src = top.src;
+      selection->color = top.color;
+      selection->status = evaluate_vote(top, res, out_w, out_h);
+    }
+    return false;
+  }
+
+  selection->found = true;
+  selection->w = best->w;
+  selection->h = best->h;
+  selection->depth_w = best->depth_w;
+  selection->depth_h = best->depth_h;
+  selection->votes = best->count;
+  selection->src = best->src;
+  selection->color = best->color;
+  selection->status = kCandidateAccept;
+  return true;
+}
+
+/* Confirmed-candidate window. A per-scan selection must be seen in at least
+ * `min_hits` scans within `span_ns` before it is published, which keeps a
+ * one-frame offscreen pass from becoming RENDER. The largest confirmed
+ * candidate wins; when a game permanently changes resolution the old entry
+ * expires after the span and the new one takes over. Bounded to kMax entries. */
+struct SceneCandidate {
+  uint16_t w = 0;
+  uint16_t h = 0;
+  uint32_t hits = 0;
+  uint64_t last_ns = 0;
+};
+
+class SceneWindow {
+public:
+  static constexpr size_t kMax = 8;
+
+  explicit SceneWindow(uint64_t span_ns = 8ULL * 1000000000ULL,
+                       uint32_t min_hits = 2)
+      : span_ns_(span_ns), min_hits_(min_hits ? min_hits : 1u) {}
+
+  void clear() { n_ = 0; }
+  size_t size() const { return n_; }
+  const SceneCandidate &at(size_t index) const { return c_[index]; }
+
+  void add(const ScanSelection &selection, uint64_t now_ns) {
+    if (!selection.found || selection.w == 0 || selection.h == 0)
+      return;
+    expire(now_ns);
+    for (size_t i = 0; i < n_; ++i) {
+      if (c_[i].w == selection.w && c_[i].h == selection.h) {
+        ++c_[i].hits;
+        c_[i].last_ns = now_ns;
+        return;
       }
     }
+    size_t slot = n_;
+    if (n_ == kMax) {
+      slot = 0;
+      for (size_t i = 1; i < n_; ++i)
+        if (c_[i].last_ns < c_[slot].last_ns)
+          slot = i;
+    } else {
+      ++n_;
+    }
+    c_[slot] = SceneCandidate{selection.w, selection.h, 1u, now_ns};
   }
-  return false;
+
+  bool pick(uint64_t now_ns, uint16_t *w, uint16_t *h) const {
+    if (!w || !h)
+      return false;
+    const SceneCandidate *best = nullptr;
+    for (size_t i = 0; i < n_; ++i) {
+      const SceneCandidate &candidate = c_[i];
+      if (candidate.hits < min_hits_ ||
+          candidate.last_ns + span_ns_ < now_ns)
+        continue;
+      if (!best ||
+          static_cast<uint32_t>(candidate.w) * candidate.h >
+              static_cast<uint32_t>(best->w) * best->h ||
+          (candidate.w == best->w && candidate.h == best->h &&
+           candidate.hits > best->hits))
+        best = &candidate;
+    }
+    if (!best)
+      return false;
+    *w = best->w;
+    *h = best->h;
+    return true;
+  }
+
+private:
+  void expire(uint64_t now_ns) {
+    size_t kept = 0;
+    for (size_t i = 0; i < n_; ++i)
+      if (c_[i].last_ns + span_ns_ >= now_ns)
+        c_[kept++] = c_[i];
+    n_ = kept;
+  }
+
+  uint64_t span_ns_;
+  uint32_t min_hits_;
+  SceneCandidate c_[kMax]{};
+  size_t n_ = 0;
+};
+
+/* Compatibility wrapper used by the existing tests and callers: select with no
+ * known output mode (16:9 reference) and require the depth match. */
+inline bool pick_depth_mode(const ScanResult &res, uint16_t *w, uint16_t *h) {
+  if (!w || !h || res.votes.empty())
+    return false;
+  ScanSelection selection{};
+  if (!select_scene_mode(res, 0, 0, &selection) || !selection.found)
+    return false;
+  *w = selection.w;
+  *h = selection.h;
+  return true;
 }
 
 } // namespace prefbar::pm4
