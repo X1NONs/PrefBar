@@ -2,9 +2,11 @@
   <img src="Docs/logo.png" alt="PrefBar Logo" width="90%" height="120">
 </p>
 
-[![GitHub downloads](https://img.shields.io/github/downloads/X1NONs/PrefBar/total?style=for-the-badge&color=007BFF)](https://github.com/X1NONs/PrefBar/releases)
-![Firmware](https://img.shields.io/badge/FW-4.00%E2%80%9313.60-007BFF?style=for-the-badge)
-[![Latest release](https://img.shields.io/github/v/release/X1NONs/PrefBar?style=for-the-badge&label=release&color=007BFF)](https://github.com/X1NONs/PrefBar/releases)
+<p align="center">
+  <a href="https://github.com/X1NONs/PrefBar/releases"><img src="https://img.shields.io/github/downloads/X1NONs/PrefBar/total?style=for-the-badge&color=007BFF" alt="GitHub downloads"></a>
+  <img src="https://img.shields.io/badge/FW-4.00%E2%80%9313.60-007BFF?style=for-the-badge" alt="Firmware 4.00–13.60">
+  <a href="https://github.com/X1NONs/PrefBar/releases"><img src="https://img.shields.io/github/v/release/X1NONs/PrefBar?style=for-the-badge&label=release&color=007BFF" alt="Latest release"></a>
+</p>
 
 **Version 0.3.1**
 (**Active Development:** PrefBar ships almost weekly on weekends. New features, firmware fixes, and optimizations land constantly. Check the Releases tab to stay current)
@@ -35,6 +37,7 @@ The built-in performance bars available in some PS5 homebrew setups can conflict
 - **Independent telemetry controls:** Enable or disable FPS, frametime, 1% low, CPU usage/temperature/clock, GPU temperature/clock, fan duty, RAM, VRAM, SoC power, and M.2 temperature separately. The GPU label can be changed with `gpu_temp_label`; the M.2 label defaults to `m2` and can be changed to `ssd` with `m2_temp_label=ssd`.
 - **Compact and classic metric formats:** Compact groups related metrics; classic preserves the previous one-metric-per-row layout. Disabled metrics are omitted, and an exposed M.2 sensor channel with no valid reading displays N/A.
 - **Standalone payload:** The controller and ShellUI renderer are packaged into one combined ELF.
+- **PS5 app shortcut:** Open PrefBar's built-in Control Center directly from the PS5 interface to customize the overlay on-console.
 - **Customizable overlay:** Change text color and opacity, the shared black background and its independent opacity, font size, shadow, screen position, corner, layout, visibility, and which metric rows are displayed.
 - **Automatic configuration reload:** Settings are reloaded when a new game session starts, without restarting PrefBar.
 - **Quick toggle:** Triple-click the DualSense touchpad to show or hide the overlay. This can be disabled in the configuration.
@@ -43,11 +46,11 @@ The built-in performance bars available in some PS5 homebrew setups can conflict
 
 1. Download `Prefbar_V0.3.1.elf` from [GitHub Releases](https://github.com/X1NONs/PrefBar/releases/tag/v0.3.1).
 2. Load the payload ELF on your jailbroken PS5 using your usual payload loader.
-3. From a browser on the same local network, open the PrefBar Web Control Center at `http://<PS5-IP>:8998/`. Use it to configure the overlay and save your settings. The page includes a preview that updates as you adjust the controls.
+3. Open the **PrefBar PS5 app** from the PS5 interface. It takes you straight to PrefBar's Control Center on the console, where you can customize the overlay, preview your changes, and save your settings.
 4. Start a game. PrefBar waits for the game and ShellUI to be ready; allow a few seconds for initialization. The vertical layout normally appears at the top-left; horizontal mode is centered across the screen by default.
 5. Triple-click the DualSense touchpad to toggle the overlay on or off. It is enabled by default.
 
-The Web Control Center is embedded in the payload and starts with PrefBar. It has no authentication, so keep the PS5 on a trusted network. If you built PrefBar with the Web Control Center disabled, use the manual configuration method below instead.
+PrefBar automatically registers its **PS5 app** entry after the Control Center starts; it may take a moment to appear. The app opens the Control Center provided by the already-running payload—it does not load PrefBar itself. The Control Center has no authentication, so keep the PS5 on a trusted network. If you built PrefBar with Web Control Center support disabled, use the manual configuration method below instead.
 
 ## Compatibility
 
@@ -71,15 +74,21 @@ please [open an issue](https://github.com/X1NONs/PrefBar/issues) with your resul
 
 ## Customization
 
+### PS5 app (recommended)
+
+The **PrefBar PS5 app** is the main way to customize PrefBar. After you load the PrefBar payload, it automatically registers a **PrefBar** app entry in the PS5 interface. Open PrefBar from the PS5 app to launch the built-in Control Center directly on your console. From there, adjust the overlay's appearance and layout, choose which telemetry metrics are shown, preview the result, and save your settings.
+
+The PS5 app entry opens the Control Center served by the running PrefBar payload; it is not a separate payload or a way to load PrefBar. The combined payload must already be running.
+
 ### Web Control Center
 
-The built-in Web Control Center is the easiest way to customize PrefBar. Open `http://<PS5-IP>:8998/` in a browser on the same local network as your PS5. Adjust the overlay appearance and layout, choose which telemetry metrics are shown, and use the preview to see how the layout responds before saving.
+You can also open the same Control Center from a browser on the same local network as your PS5 by visiting `http://<PS5-IP>:8998/`. This is a useful alternative when you prefer using another device or the PS5 app entry is unavailable. Adjust the overlay appearance and layout, choose which telemetry metrics are shown, and use the preview before saving.
 
 The Save action writes the settings directly to the PS5. Changes are loaded when the next game session starts. The Control Center is included in the normal build; builds made with `PREFBAR_ENABLE_WEB=OFF` do not start the web server.
 
 ### Manual configuration
 
-The Web Control Center is the preferred method. For builds without it, or if you prefer editing the file yourself, PrefBar stores its runtime settings at:
+For builds without the Web Control Center, or when you prefer editing the settings file yourself, PrefBar stores its runtime settings at:
 
 ```text
 /data/prefbar/prefbar.conf
