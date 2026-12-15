@@ -127,10 +127,10 @@ static void test_levels(void)
         {"warning_notifications=1\ndebug_notify=2\n", 2},
         {"warning_notifications=1\ndebug_notify=3\n", 3},
         {"warning_notifications=1\ndebug_notify=4\n", 4},
-        {NULL, 2}, /* default: errors + information, no warning toasts */
-        {"warning_notifications=1\ndebug_notify=9\n", 3},
-        {"warning_notifications=1\ndebug_notify=-1\n", 3},
-        {"warning_notifications=1\ndebug_notify=abc\n", 3},
+        {NULL, 1}, /* default: errors only; startup toasts use their own category */
+        {"warning_notifications=1\ndebug_notify=9\n", 1},
+        {"warning_notifications=1\ndebug_notify=-1\n", 1},
+        {"warning_notifications=1\ndebug_notify=abc\n", 1},
     };
     for (unsigned c = 0; c < sizeof cases / sizeof *cases; c++)
     {
@@ -242,6 +242,17 @@ static void test_notification_switches(void)
     prefbar_debug_event(DBG_ERR, "allowed.error", "error");
     prefbar_debug_event(DBG_INFO, "muted.info", "info");
     CHECK(g_sim_toasts == 1, "debug_notifications=0 should preserve error toasts only, got %d", g_sim_toasts);
+
+    reset("notifications=1\nstartup_notification=1\ndebug_notifications=0\ndebug_notify=0\n");
+    prefbar_startup_event("web.ready", "Control Center ready");
+    prefbar_debug_event(DBG_INFO, "muted.info", "info");
+    CHECK(g_sim_toasts == 1,
+          "startup-category events should ignore debug verbosity and debug_notifications");
+
+    reset("notifications=1\nstartup_notification=0\ndebug_notifications=1\ndebug_notify=4\n");
+    prefbar_startup_event("web.ready", "Control Center ready");
+    CHECK(g_sim_toasts == 0,
+          "startup_notification=0 should suppress Control Center startup events");
 }
 
 static void test_config_file_and_values(void)
@@ -292,14 +303,23 @@ static void test_config_file_and_values(void)
               strstr(defaults_text, "show_ram=1") &&
               strstr(defaults_text, "show_vram=1"),
           "default config should expose separate CPU, RAM, and VRAM controls");
-    CHECK(strstr(defaults_text, "warning_notifications=0") != NULL,
-          "new default config should disable warning toasts explicitly");
-    CHECK(cfg.notifications == 1 && cfg.touchpad_toggle == 1,
-          "default notifications and touchpad toggle should be enabled");
-    CHECK(cfg.warning_notifications == 0 && cfg.debug_notify == 3,
-          "warnings should be muted by default without lowering information verbosity");
+    CHECK(strstr(defaults_text, "warning_notifications=0") != NULL &&
+              strstr(defaults_text, "debug_notifications=0") != NULL &&
+              strstr(defaults_text, "debug_notify=1") != NULL,
+          "new default config should disable warning/debug toasts and limit events to errors");
+    CHECK(cfg.notifications == 1 && cfg.startup_notification == 1 &&
+              cfg.error_notifications == 1 && cfg.touchpad_toggle == 1,
+          "default master, startup, error notifications and touchpad toggle should be enabled");
+    CHECK(cfg.warning_notifications == 0 && cfg.debug_notifications == 0 &&
+              cfg.debug_notify == 1,
+          "only startup and error notifications should be enabled by default");
     CHECK(cfg.text_opacity == 100,
           "default text opacity should be fully opaque");
+    CHECK(strstr(defaults_text, "background_enabled=1") != NULL &&
+              strstr(defaults_text, "background_opacity=70") != NULL,
+          "default config should enable the black background at 70 percent opacity");
+    CHECK(cfg.background_enabled == 1 && cfg.background_opacity == 70,
+          "background defaults should be enabled with 70 percent opacity");
 
     /* An older config's grouped toggles seed the new individual toggles. */
     FILE *f = fopen(PREFBAR_CONFIG_PATH, "w");
@@ -328,6 +348,8 @@ static void test_config_file_and_values(void)
               cfg.overlay_horizontal_spacing == PREFBAR_HORIZONTAL_SPACING_LONG &&
               cfg.overlay_horizontal_align == PREFBAR_HORIZONTAL_ALIGN_CENTER,
           "migration should preserve existing spacing and default new alignment to center");
+    CHECK(cfg.background_enabled == 1 && cfg.background_opacity == 70,
+          "legacy configs should receive the enabled 70 percent background defaults");
     CHECK(cfg.warning_notifications == 0,
           "legacy configs without warning_notifications should migrate to warnings muted");
     char migrated_text[8192] = {0};
@@ -343,6 +365,9 @@ static void test_config_file_and_values(void)
           "migration should add exactly one disabled warning-notification setting");
     CHECK(text_occurrences(migrated_text, "text_opacity=100") == 1,
           "migration should add exactly one default text-opacity setting");
+    CHECK(text_occurrences(migrated_text, "background_enabled=1") == 1 &&
+              text_occurrences(migrated_text, "background_opacity=70") == 1,
+          "migration should add exactly one background enable and opacity setting");
     CHECK(text_occurrences(migrated_text, "show_m2_temp=1") == 1 &&
               text_occurrences(migrated_text, "m2_temp_label=m2") == 1,
           "migration should add the M.2 metric and label exactly once");
