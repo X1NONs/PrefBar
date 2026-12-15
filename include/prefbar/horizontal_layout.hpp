@@ -1,0 +1,93 @@
+/*
+ * Copyright (C) 2026 X1NONs
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#ifndef PREFBAR_HORIZONTAL_LAYOUT_HPP
+#define PREFBAR_HORIZONTAL_LAYOUT_HPP
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace prefbar {
+
+/*
+ * Hash the row's non-numeric structure. Numeric runs are normalized so a
+ * value changing from one to three digits does not create a new slot.
+ */
+inline std::uint32_t horizontal_row_signature(const char* text) noexcept {
+    std::uint32_t hash = 2166136261u;
+    bool in_number = false;
+    if (!text)
+        return hash;
+
+    const auto mix = [&hash](std::uint8_t value) noexcept {
+        hash ^= value;
+        hash *= 16777619u;
+    };
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
+        const bool numeric = (*p >= '0' && *p <= '9') || *p == '.' ||
+                             *p == '-' || *p == '+';
+        if (numeric) {
+            if (!in_number)
+                mix(static_cast<std::uint8_t>('#'));
+            in_number = true;
+        } else {
+            mix(*p);
+            in_number = false;
+        }
+    }
+    return hash;
+}
+
+/*
+ * Retain the widest measured text for each horizontal row. PUI labels use
+ * FitWidthToText, so their measured widths can fluctuate as telemetry changes.
+ * Keeping each slot at its high-water mark prevents repeated back-and-forth
+ * movement. A slot can expand when a genuinely wider value appears, but never
+ * shrinks until the layout is rebuilt.
+ */
+template <std::size_t Count>
+class StableWidthCache {
+public:
+    void reset() noexcept {
+        widths_.fill(0.0f);
+        signatures_.fill(0u);
+        initialized_.fill(false);
+    }
+
+    float reserve(std::size_t index, std::uint32_t signature, float measured) noexcept {
+        if (index >= Count)
+            return 0.0f;
+        if (!initialized_[index] || signatures_[index] != signature) {
+            initialized_[index] = true;
+            signatures_[index] = signature;
+            widths_[index] = std::isfinite(measured) && measured > 0.0f
+                ? measured : 0.0f;
+        } else if (std::isfinite(measured) && measured > widths_[index]) {
+            widths_[index] = measured;
+        }
+        return widths_[index];
+    }
+
+    void scale(float factor) noexcept {
+        if (!std::isfinite(factor) || factor <= 0.0f)
+            return;
+        for (float& width : widths_)
+            width *= factor;
+    }
+
+    float get(std::size_t index) const noexcept {
+        return index < Count ? widths_[index] : 0.0f;
+    }
+
+private:
+    std::array<float, Count> widths_{};
+    std::array<std::uint32_t, Count> signatures_{};
+    std::array<bool, Count> initialized_{};
+};
+
+} // namespace prefbar
+
+#endif // PREFBAR_HORIZONTAL_LAYOUT_HPP
