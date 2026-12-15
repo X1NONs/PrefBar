@@ -802,7 +802,8 @@ static void ensure_default_config_file(void)
         "overlay_horizontal=0\n"
         "overlay_horizontal_spacing=medium\n"
         "overlay_horizontal_align=center\n"
-        "overlay_format=compact\n\n"
+        "overlay_format=compact\n"
+        "overlay_spacing=tight\n\n"
         "[telemetry]\n"
         "sensors=1\n"
         "show_fps=1\n"
@@ -2153,6 +2154,8 @@ static void write_file_atomic(const char *name, const char *text)
 /* overlay format values are stable config tokens: compact is the new default. */
 #define PREFBAR_OVERLAY_FORMAT_COMPACT 0
 #define PREFBAR_OVERLAY_FORMAT_CLASSIC 1
+#define PREFBAR_OVERLAY_FORMAT_GRID 2   /* aligned columns, dim labels            */
+#define PREFBAR_OVERLAY_FORMAT_PC 3     /* PC-style card with colour-coded values */
 
 /* runtime configuration (loaded from <DATA_DIR>/prefbar.conf) */
 typedef struct
@@ -2173,6 +2176,7 @@ typedef struct
     int fan_target_temperature;
     int overlay_horizontal, overlay_horizontal_spacing, overlay_horizontal_align;
     int overlay_format;
+    int overlay_spacing;   /* PREFBAR_SPACING_*: distance between stacked rows */
     int touchpad_toggle;
     float text_r, text_g, text_b;
 } config_t;
@@ -2270,6 +2274,135 @@ static void append_compact_value(char *values, size_t values_size,
     app(values, values_size, "%s", value);
 }
 
+/* ------------------------------------------------------------ table rows
+ * Grid and PC layouts send rows made of cells joined by PREFBAR_CELL_SEP. Each
+ * cell may start with a PREFBAR_ST_* style byte. The renderer lines the cells
+ * up into columns and colours them; it never has to parse a reading. */
+static void table_cell(char *row, size_t size, unsigned char style, const char *fmt, ...)
+{
+    size_t len = strlen(row);
+    if (len >= size - 1)
+        return;
+    if (len > 0)
+        row[len++] = PREFBAR_CELL_SEP;
+    if (style && len < size - 1)
+        row[len++] = (char)style;
+    row[len] = '\0';
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(row + len, size - len, fmt, ap);
+    va_end(ap);
+}
+
+/* Value style: colour-coded in the PC card, neutral in the grid. */
+static unsigned char table_value_style(int pc, int level)
+{
+    return pc ? prefbar_style_for_level(level, 0) : (unsigned char)PREFBAR_ST_VALUE;
+}
+
+static unsigned char table_label_style(int pc, unsigned char category)
+{
+    return pc ? category : (unsigned char)PREFBAR_ST_LABEL;
+}
+
+/* One reading per row, "label value", the way PC overlays list them:
+ *   CPU 45%
+ *   CPU 62C
+ * Every cell is left aligned, so a value gaining a digit only changes its own
+ * tail and the card stays narrow. */
+static void table_row(char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN], int *n,
+                      unsigned char label_style, const char *label,
+                      unsigned char value_style, const char *fmt, ...)
+{
+    char row[PREFBAR_ROW_LEN];
+    char value[PREFBAR_ROW_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(value, sizeof value, fmt, ap);
+    va_end(ap);
+    row[0] = '\0';
+    table_cell(row, sizeof row, label_style, "%s", label);
+    table_cell(row, sizeof row, value_style, "%s", value);
+    append_overlay_row(rows, n, row);
+}
+
+static void build_table_rows(const config_t *cfg, const report_t *r, const sensors_t *s,
+                             char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN], int *n, int pc)
+{
+    const int sensors = cfg->sensors;
+    const char *m2_label = cfg->m2_temp_label_ssd ? "SSD" : "M.2";
+    const unsigned char frame_label = table_label_style(pc, PREFBAR_ST_FRAME);
+
+    if (cfg->show_fps)
+    {
+        if (pc)
+        {
+            /* The PC card leads with a large, colour-coded frame rate. */
+            char row[PREFBAR_ROW_LEN];
+            row[0] = '\0';
+            if (r->idle)
+                table_cell(row, sizeof row, PREFBAR_ST_BIG_VALUE, "--");
+            else
+                table_cell(row, sizeof row,
+                           prefbar_style_for_level(prefbar_level_fps(r->fps), 1), "%.0f", r->fps);
+            table_cell(row, sizeof row, PREFBAR_ST_FRAME, "FPS");
+            append_overlay_row(rows, n, row);
+        }
+        else
+            table_row(rows, n, PREFBAR_ST_LABEL, "FPS", PREFBAR_ST_VALUE,
+                      r->idle ? "--" : "%.1f", r->fps);
+    }
+    if (cfg->show_frametime)
+        table_row(rows, n, frame_label, "FT", PREFBAR_ST_VALUE,
+                  r->idle ? "--" : "%.1fms", r->avg_ms);
+    if (cfg->show_1percent_low)
+        table_row(rows, n, frame_label, "1%L", PREFBAR_ST_VALUE,
+                  r->idle ? "--" : "%.1f", r->low1_fps);
+
+    const unsigned char cpu = table_label_style(pc, PREFBAR_ST_CPU);
+    if (sensors && cfg->show_cpu_usage && s->have_cpu)
+        table_row(rows, n, cpu, "CPU", table_value_style(pc, prefbar_level_load(s->cpu_avg)),
+                  "%.0f%%", s->cpu_avg);
+    if (sensors && cfg->show_cpu_temp && s->have_cpu_temp)
+        table_row(rows, n, cpu, "CPU", table_value_style(pc, prefbar_level_temp(s->cpu_temp)),
+                  "%dC", s->cpu_temp);
+    if (sensors && cfg->show_cpu_clock && s->have_cpu_clock)
+        table_row(rows, n, cpu, "CPU", PREFBAR_ST_VALUE, "%dMHz", s->cpu_clock_mhz);
+
+    const unsigned char gpu = table_label_style(pc, PREFBAR_ST_GPU);
+    if (sensors && cfg->show_gpu_temp && s->have_soc_temp)
+        table_row(rows, n, gpu, cfg->gpu_temp_label_soc ? "SoC" : "GPU",
+                  table_value_style(pc, prefbar_level_temp(s->soc_temp)), "%dC", s->soc_temp);
+    if (sensors && cfg->show_gpu_clock && s->have_gpu_clock)
+        table_row(rows, n, gpu, "GPU", PREFBAR_ST_VALUE, "%dMHz", s->gpu_clock_mhz);
+
+    const unsigned char mem = table_label_style(pc, PREFBAR_ST_MEM);
+    if (sensors && cfg->show_ram && s->have_ram)
+    {
+        const double pct = s->ram_total_mb > 0 ? 100.0 * s->ram_used_mb / s->ram_total_mb : 0.0;
+        table_row(rows, n, mem, "RAM", table_value_style(pc, prefbar_level_load(pct)),
+                  "%.1f/%.1fG", (double)s->ram_used_mb / 1024.0, (double)s->ram_total_mb / 1024.0);
+    }
+    if (sensors && cfg->show_vram && s->have_vram)
+        table_row(rows, n, mem, "VRAM", table_value_style(pc, prefbar_level_load(s->vram_pct)),
+                  "%.0f%%", s->vram_pct);
+
+    const unsigned char sys = table_label_style(pc, PREFBAR_ST_SYS);
+    if (sensors && cfg->show_fan_duty && s->have_fan)
+        table_row(rows, n, sys, "FAN", table_value_style(pc, prefbar_level_load(s->fan)),
+                  "%d%%", s->fan);
+    if (sensors && cfg->show_power && s->have_power)
+        table_row(rows, n, sys, "PWR", PREFBAR_ST_VALUE, "%.0fW", s->power_w);
+    if (sensors && cfg->show_m2_temp && s->m2_temp_api_present)
+    {
+        if (s->have_m2_temp)
+            table_row(rows, n, sys, m2_label,
+                      table_value_style(pc, prefbar_level_ssd_temp(s->m2_temp)), "%dC", s->m2_temp);
+        else
+            table_row(rows, n, sys, m2_label, PREFBAR_ST_VALUE, "N/A");
+    }
+}
+
 static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s,
                       char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN])
 {
@@ -2358,6 +2491,12 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
     }
 
     }
+    else if (cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_GRID ||
+             cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC)
+    {
+        build_table_rows(cfg, r, s, rows, &n,
+                         cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC);
+    }
     else
     {
         /* Compact groups related readings; each show_* switch remains independent. */
@@ -2436,10 +2575,17 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
 
     if (cfg->ov_mode == 1 && cfg->sensors)
     {
+        /* Debug rows are free text; in a table layout they are one dim,
+         * left-aligned cell. */
+        const char debug_prefix[2] = {
+            (cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_GRID ||
+             cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC)
+                ? (char)PREFBAR_ST_LABEL : '\0',
+            '\0'};
         if (cfg->show_cpu_usage && s->have_cpu)
         {
             row[0] = '\0';
-            snprintf(row, sizeof row, "cores:");
+            snprintf(row, sizeof row, "%scores:", debug_prefix);
             for (int i = 0; i < NCORES; ++i)
             {
                 if (s->core_ok[i])
@@ -2452,7 +2598,7 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
         if (s->dbg_have)
         {
             row[0] = '\0';
-            snprintf(row, sizeof row, "idle/dt:");
+            snprintf(row, sizeof row, "%sidle/dt:", debug_prefix);
             for (int i = 0; i < NCORES; ++i)
                 app(row, sizeof row, " %.2f", (double)s->dbg_ratio[i]);
             append_overlay_row(rows, &n, row);
@@ -2487,7 +2633,11 @@ static void overlay_send(const config_t *cfg, char rows[PREFBAR_ROWS][PREFBAR_RO
     p.rows = (uint8_t)n;
     uint8_t horizontal_spacing_flags = 0;
     uint8_t horizontal_alignment_flags = 0;
-    if (cfg->overlay_horizontal)
+    const int table_layout = cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_GRID ||
+                             cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC;
+    /* Table layouts are vertical cards; horizontal bars only exist as text. */
+    const int horizontal = cfg->overlay_horizontal && !table_layout;
+    if (horizontal)
     {
         if (cfg->overlay_horizontal_spacing == PREFBAR_HORIZONTAL_SPACING_SHORT)
             horizontal_spacing_flags = PREFBAR_WIRE_FLAG_HORIZONTAL_GAP_SHORT;
@@ -2504,7 +2654,7 @@ static void overlay_send(const config_t *cfg, char rows[PREFBAR_ROWS][PREFBAR_RO
     p.flags = (uint8_t)((cfg->text_shadow ? PREFBAR_WIRE_FLAG_TEXT_SHADOW : 0u) |
                         (cfg->touchpad_toggle ? PREFBAR_WIRE_FLAG_TOUCHPAD_TOGGLE : 0u) |
                         (cfg->overlay ? PREFBAR_WIRE_FLAG_OVERLAY_ENABLED : 0u) |
-                        (cfg->overlay_horizontal ? PREFBAR_WIRE_FLAG_HORIZONTAL : 0u) |
+                        (horizontal ? PREFBAR_WIRE_FLAG_HORIZONTAL : 0u) |
                         horizontal_spacing_flags | horizontal_alignment_flags);
     p.font_size = (uint16_t)cfg->ov_font;
     p.margin_x = (float)cfg->ov_x;
@@ -2515,6 +2665,10 @@ static void overlay_send(const config_t *cfg, char rows[PREFBAR_ROWS][PREFBAR_RO
     p.a = (float)cfg->text_opacity / 100.0f;
     p.background_enabled = (uint8_t)cfg->background_enabled;
     p.background_opacity = (uint8_t)cfg->background_opacity;
+    p.layout = (uint8_t)(cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_GRID ? PREFBAR_LAYOUT_GRID
+                         : cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC  ? PREFBAR_LAYOUT_PC
+                                                                             : PREFBAR_LAYOUT_TEXT);
+    p.spacing = (uint8_t)cfg->overlay_spacing;
     for (int i = 0; i < n; i++)
     {
         size_t len = strnlen(rows[i], PREFBAR_ROW_LEN - 1);
@@ -2845,6 +2999,7 @@ static void config_defaults(config_t *c)
     c->overlay_horizontal_spacing = PREFBAR_HORIZONTAL_SPACING_MEDIUM;
     c->overlay_horizontal_align = PREFBAR_HORIZONTAL_ALIGN_CENTER;
     c->overlay_format = PREFBAR_OVERLAY_FORMAT_COMPACT;
+    c->overlay_spacing = PREFBAR_SPACING_TIGHT;
     c->touchpad_toggle = 1;
     c->text_r = 0.95f;
     c->text_g = 0.95f;
@@ -2956,9 +3111,17 @@ static void config_apply_value(config_t *c, const char *key, const char *value)
     CONFIG_INT("overlay_horizontal", overlay_horizontal, 0, 0, 1)
     if (strcmp(key, "overlay_format") == 0)
     {
-        c->overlay_format = strcmp(value, "classic") == 0
-                                ? PREFBAR_OVERLAY_FORMAT_CLASSIC
-                                : PREFBAR_OVERLAY_FORMAT_COMPACT;
+        c->overlay_format = strcmp(value, "classic") == 0 ? PREFBAR_OVERLAY_FORMAT_CLASSIC
+                          : strcmp(value, "grid") == 0    ? PREFBAR_OVERLAY_FORMAT_GRID
+                          : strcmp(value, "pc") == 0      ? PREFBAR_OVERLAY_FORMAT_PC
+                                                          : PREFBAR_OVERLAY_FORMAT_COMPACT;
+        return;
+    }
+    if (strcmp(key, "overlay_spacing") == 0)
+    {
+        c->overlay_spacing = strcmp(value, "normal") == 0 ? PREFBAR_SPACING_NORMAL
+                           : strcmp(value, "loose") == 0  ? PREFBAR_SPACING_LOOSE
+                                                          : PREFBAR_SPACING_TIGHT;
         return;
     }
     if (strcmp(key, "overlay_horizontal_align") == 0)

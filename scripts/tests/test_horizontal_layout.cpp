@@ -238,6 +238,132 @@ void test_estimates_never_become_the_permanent_slot() {
     CHECK(cache.reserve_estimate(1, 0x22u, std::numeric_limits<float>::quiet_NaN()) == 0.0f,
           "invalid estimates reserve nothing");
 }
+void test_line_pitch_is_tight_but_not_overlapping() {
+    CHECK(prefbar::line_pitch(26) < 26.0f * 1.3f,
+          "stacked rows must be closer than the old 1.3 em pitch");
+    CHECK(prefbar::line_pitch(26) > 26.0f,
+          "rows must stay further apart than one em so lines never touch");
+}
+
+void test_slots_relax_after_calm_but_never_while_in_use() {
+    prefbar::StableWidthCache<1> cache;
+    cache.set_decay_window_ms(10000);
+    const auto sig = 0x5u;
+    CHECK(cache.reserve(0, sig, 100.0f, 0) == 100.0f, "first reading sets the slot");
+    CHECK(cache.reserve(0, sig, 140.0f, 1000) == 140.0f, "a wider reading grows it at once");
+    /* narrow readings only: the 140 outlier stays reserved for two windows */
+    CHECK(cache.reserve(0, sig, 100.0f, 9000) == 140.0f, "no shrink inside the window");
+    CHECK(cache.reserve(0, sig, 100.0f, 15000) == 140.0f, "no shrink in the next window yet");
+    CHECK(cache.reserve(0, sig, 100.0f, 22000) == 140.0f, "still inside the second window");
+    CHECK(cache.reserve(0, sig, 100.0f, 26000) == 100.0f, "outlier forgotten after calm");
+    /* seen again: grows again immediately */
+    CHECK(cache.reserve(0, sig, 140.0f, 27000) == 140.0f, "outlier grows the slot back");
+    /* a continuously wide value never lets the slot shrink */
+    for (std::uint64_t t = 28000; t < 90000; t += 1000)
+        CHECK(cache.reserve(0, sig, 140.0f, t) == 140.0f, "stays wide while it is used");
+}
+
+void test_decay_disabled_keeps_high_water() {
+    prefbar::StableWidthCache<1> cache;
+    CHECK(cache.reserve(0, 7u, 150.0f, 0) == 150.0f, "set");
+    CHECK(cache.reserve(0, 7u, 90.0f, 10000000) == 150.0f, "default never shrinks");
+}
+
+void test_line_pitch_levels() {
+    CHECK(prefbar::line_pitch(30, prefbar::kSpacingTight) < prefbar::line_pitch(30, prefbar::kSpacingNormal),
+          "tight is tighter than normal");
+    CHECK(prefbar::line_pitch(30, prefbar::kSpacingNormal) < prefbar::line_pitch(30, prefbar::kSpacingLoose),
+          "loose is the airiest");
+    CHECK(prefbar::line_pitch(30, prefbar::kSpacingTight) > 30.0f,
+          "even tight rows stay further apart than one em");
+    CHECK(prefbar::line_pitch(30) == prefbar::line_pitch(30, prefbar::kSpacingNormal),
+          "default pitch is normal");
+}
+
+void test_table_columns_and_alignment() {
+    /* row 0: label | value | value     row 1: label | value */
+    prefbar::TableCellIn cells[5] = {
+        {40, 40, 30, false}, {60, 60, 30, true}, {80, 80, 30, true},
+        {40, 40, 30, false}, {90, 50, 30, true},
+    };
+    const std::size_t first[2] = {0, 3};
+    const std::size_t count[2] = {3, 2};
+    prefbar::TableCellOut out[5];
+    const auto ext = prefbar::layout_table(cells, first, count, 2, 10.0f, 4.0f, out);
+    /* columns: 40, 90 (widest of 60 and 90), 80 */
+    CHECK(ext.width == 40 + 10 + 90 + 10 + 80, "table width is the sum of its columns, got %.0f", ext.width);
+    CHECK(ext.height == 30 + 4 + 30, "two rows with a gap");
+    CHECK(out[0].x == 0 && out[3].x == 0, "labels hug the left edge");
+    CHECK(out[1].x == 50 + (90 - 60), "a narrow value hugs the right edge of its column");
+    CHECK(out[4].x == 50 + (90 - 50), "a shorter current text moves right inside the same column");
+    CHECK(out[2].x == 150, "third column starts after both earlier columns");
+    CHECK(out[3].y == 34, "second row sits below the first");
+}
+
+void test_table_right_edge_is_stable_when_digits_change() {
+    prefbar::TableCellIn a[2] = {{40, 40, 30, false}, {90, 90, 30, true}};
+    prefbar::TableCellIn b[2] = {{40, 40, 30, false}, {90, 52, 30, true}};
+    const std::size_t first[1] = {0};
+    const std::size_t count[1] = {2};
+    prefbar::TableCellOut oa[2], ob[2];
+    (void)prefbar::layout_table(a, first, count, 1, 8.0f, 0.0f, oa);
+    (void)prefbar::layout_table(b, first, count, 1, 8.0f, 0.0f, ob);
+    CHECK(oa[1].x + 90 == ob[1].x + 52, "right edge must not move when the value gets shorter");
+    CHECK(oa[0].x == ob[0].x, "label must not move at all");
+}
+
+void test_table_big_cell_shares_the_row_baseline() {
+    prefbar::TableCellIn cells[2] = {{80, 80, 48, true}, {40, 40, 30, false}};
+    const std::size_t first[1] = {0};
+    const std::size_t count[1] = {2};
+    prefbar::TableCellOut out[2];
+    const auto ext = prefbar::layout_table(cells, first, count, 1, 8.0f, 0.0f, out);
+    CHECK(ext.height == 48, "row height follows the tallest cell");
+    CHECK(out[0].y == 0 && out[1].y == 18, "the shorter cell is bottom aligned with the big one");
+}
+
+void test_table_is_safe_with_bad_input() {
+    prefbar::TableCellOut out[1];
+    CHECK(prefbar::layout_table(nullptr, nullptr, nullptr, 1, 1, 1, out).width == 0, "null cells");
+    prefbar::TableCellIn cells[1] = {{10, 10, 10, true}};
+    const std::size_t first[1] = {0};
+    const std::size_t count[1] = {0};
+    CHECK(prefbar::layout_table(cells, first, count, 1, 1, 1, out).width == 0, "empty row");
+    CHECK(prefbar::table_cell_font_px(30, true) > 30 && prefbar::table_cell_font_px(30, false) == 30,
+          "big cells use a larger font");
+}
+
+void test_wrap_keeps_everything_on_one_line_when_it_fits() {
+    const float w[3] = {100, 100, 100};
+    std::size_t line_of[3]; float lw[prefbar::kMaxWrapLines] = {};
+    CHECK(prefbar::wrap_items(w, 3, 10, 400, line_of, lw) == 1, "fits on one line");
+    CHECK(line_of[0] == 0 && line_of[2] == 0 && lw[0] == 320, "line width includes gaps, got %.0f", lw[0]);
+    CHECK(prefbar::wrap_items(w, 3, 10, 320, line_of, lw) == 1, "exactly fitting stays on one line");
+}
+
+void test_wrap_starts_a_second_line_only_when_needed() {
+    const float w[4] = {100, 100, 100, 100};
+    std::size_t line_of[4]; float lw[prefbar::kMaxWrapLines] = {};
+    CHECK(prefbar::wrap_items(w, 4, 10, 330, line_of, lw) == 2, "needs two lines");
+    CHECK(line_of[0] == 0 && line_of[2] == 0 && line_of[3] == 1, "the last item moves down");
+    CHECK(lw[0] == 320 && lw[1] == 100, "line widths");
+    CHECK(prefbar::wrap_items(w, 4, 10, 50, line_of, lw) == 4, "nothing fits: one item per line");
+    CHECK(prefbar::wrap_items(nullptr, 0, 10, 50, nullptr, nullptr) == 0, "no items");
+}
+
+void test_fit_scale_prefers_wrapping_over_shrinking() {
+    const float w[4] = {100, 100, 100, 100};
+    /* 4 items need 430 on one line; with 2 lines 210 is enough */
+    CHECK(prefbar::fit_wrap_scale(w, 4, 10, 300, 1.0f, 0.2f, 2) == 1.0f,
+          "wrapping to two lines keeps full size");
+    const float s = prefbar::fit_wrap_scale(w, 4, 10, 150, 1.0f, 0.2f, 2);
+    CHECK(s < 1.0f && s > 0.5f, "shrinks only when two lines are not enough, got %.2f", s);
+    float scaled[4];
+    for (int i = 0; i < 4; ++i) scaled[i] = w[i] * s;
+    CHECK(prefbar::wrap_items(scaled, 4, 10 * s, 150, nullptr, nullptr) <= 2, "the result really fits");
+    CHECK(prefbar::fit_wrap_scale(w, 4, 10, 1, 1.0f, 0.3f, 2) == 0.3f, "never below the minimum");
+    CHECK(prefbar::fit_wrap_scale(w, 4, 10, 1000, 0.9f, 0.3f, 2) == 0.9f, "never above the target");
+}
 } // namespace
 
 int main() {
@@ -253,6 +379,17 @@ int main() {
     test_segment_slots_keep_following_readings_still();
     test_segment_splitting_edge_cases();
     test_estimates_never_become_the_permanent_slot();
+    test_line_pitch_is_tight_but_not_overlapping();
+    test_slots_relax_after_calm_but_never_while_in_use();
+    test_decay_disabled_keeps_high_water();
+    test_line_pitch_levels();
+    test_table_columns_and_alignment();
+    test_table_right_edge_is_stable_when_digits_change();
+    test_table_big_cell_shares_the_row_baseline();
+    test_table_is_safe_with_bad_input();
+    test_wrap_keeps_everything_on_one_line_when_it_fits();
+    test_wrap_starts_a_second_line_only_when_needed();
+    test_fit_scale_prefers_wrapping_over_shrinking();
     if (failures != 0) {
         std::printf("%d layout test(s) failed\n", failures);
         return 1;
