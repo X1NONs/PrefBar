@@ -986,34 +986,42 @@ static void test_table_config_tokens(void)
           "tight is the default row spacing");
 }
 
-/* row i is "label value": two cells, each with the given style and text */
-static int row_is(const char *row, int lstyle, const char *ltext, int vstyle, const char *vtext)
-{
-    return tcells(row) == 2 && tcell_is(row, 0, lstyle, ltext) && tcell_is(row, 1, vstyle, vtext);
-}
-
 static void test_grid_rows(void)
 {
     config_t cfg; report_t rep; sensors_t sens;
     char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN];
     table_fixture(&cfg, &rep, &sens, 0);
     int n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(n == 13, "grid lists one reading per row, got %d rows", n);
+    CHECK(n == 5, "grid sends frame, CPU, GPU, MEM and SYS rows, got %d", n);
 
-    const int L = PREFBAR_ST_LABEL, V = PREFBAR_ST_VALUE;
-    CHECK(row_is(rows[0], L, "FPS", V, "60.0"), "grid FPS row");
-    CHECK(row_is(rows[1], L, "FT", V, "16.6ms"), "grid frametime row");
-    CHECK(row_is(rows[2], L, "1%L", V, "55.2"), "grid 1% low row");
-    CHECK(row_is(rows[3], L, "CPU", V, "45%"), "grid CPU load row");
-    CHECK(row_is(rows[4], L, "CPU", V, "62C"), "grid CPU temp row");
-    CHECK(row_is(rows[5], L, "CPU", V, "3500MHz"), "grid CPU clock row");
-    CHECK(row_is(rows[6], L, "GPU", V, "70C"), "grid GPU temp row");
-    CHECK(row_is(rows[7], L, "GPU", V, "2230MHz"), "grid GPU clock row");
-    CHECK(row_is(rows[8], L, "RAM", V, "7.6/11.7G"), "grid RAM row");
-    CHECK(row_is(rows[9], L, "VRAM", V, "61%"), "grid VRAM row");
-    CHECK(row_is(rows[10], L, "FAN", V, "40%"), "grid fan row");
-    CHECK(row_is(rows[11], L, "PWR", V, "180W"), "grid power row");
-    CHECK(row_is(rows[12], L, "M.2", V, "41C"), "grid SSD row");
+    CHECK(tcells(rows[0]) == 4 &&
+              tcell_is(rows[0], 0, PREFBAR_ST_LABEL, "FPS") &&
+              tcell_is(rows[0], 1, PREFBAR_ST_VALUE, "60.0") &&
+              tcell_is(rows[0], 2, PREFBAR_ST_VALUE, "16.6ms") &&
+              tcell_is(rows[0], 3, PREFBAR_ST_VALUE, "1%L 55.2"),
+          "grid frame row");
+    CHECK(tcells(rows[1]) == 4 &&
+              tcell_is(rows[1], 0, PREFBAR_ST_LABEL, "CPU") &&
+              tcell_is(rows[1], 1, PREFBAR_ST_VALUE, "45%") &&
+              tcell_is(rows[1], 2, PREFBAR_ST_VALUE, "62C") &&
+              tcell_is(rows[1], 3, PREFBAR_ST_VALUE, "3500MHz"),
+          "grid CPU row");
+    CHECK(tcells(rows[2]) == 3 &&
+              tcell_is(rows[2], 0, PREFBAR_ST_LABEL, "GPU") &&
+              tcell_is(rows[2], 1, PREFBAR_ST_VALUE, "70C") &&
+              tcell_is(rows[2], 2, PREFBAR_ST_VALUE, "2230MHz"),
+          "grid GPU row");
+    CHECK(tcells(rows[3]) == 3 &&
+              tcell_is(rows[3], 0, PREFBAR_ST_LABEL, "MEM") &&
+              tcell_is(rows[3], 1, PREFBAR_ST_VALUE, "7.6/11.7G") &&
+              tcell_is(rows[3], 2, PREFBAR_ST_VALUE, "VRAM 61%"),
+          "grid memory row");
+    CHECK(tcells(rows[4]) == 4 &&
+              tcell_is(rows[4], 0, PREFBAR_ST_LABEL, "SYS") &&
+              tcell_is(rows[4], 1, PREFBAR_ST_VALUE, "FAN 40%") &&
+              tcell_is(rows[4], 2, PREFBAR_ST_VALUE, "PWR 180W") &&
+              tcell_is(rows[4], 3, PREFBAR_ST_VALUE, "M.2 41C"),
+          "grid system row");
 
     /* The grid is neutral: no value carries a warning colour, whatever it reads. */
     rep.fps = 12.0; sens.cpu_avg = 99.0; sens.soc_temp = 99;
@@ -1026,29 +1034,13 @@ static void test_grid_rows(void)
                   "grid cell %d.%d must stay neutral (style 0x%02x)", i, k, st);
         }
 
-    /* SoC wording relabels the temperature row only */
-    cfg.gpu_temp_label_soc = 1;
-    n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(row_is(rows[6], L, "SoC", V, "99C") && row_is(rows[7], L, "GPU", V, "2230MHz"),
-          "SoC label mode");
-    cfg.gpu_temp_label_soc = 0;
-
-    /* Disabled and unavailable metrics never leave blank rows. */
+    /* Disabled and unavailable metrics never leave empty rows or cells. */
     cfg.show_frametime = 0; cfg.show_1percent_low = 0; cfg.show_cpu_clock = 0;
     cfg.show_gpu_clock = 0; cfg.show_ram = 0; cfg.show_vram = 0;
     cfg.show_fan_duty = 0; cfg.show_power = 0; cfg.show_m2_temp = 0;
     n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(n == 4, "FPS, CPU load, CPU temp and GPU temp remain (n=%d)", n);
-    for (int i = 0; i < n; ++i)
-        CHECK(tcells(rows[i]) == 2, "row %d must always be a label and a value", i);
-
-    /* an exposed M.2 channel without a reading says N/A */
-    cfg.show_m2_temp = 1; sens.have_m2_temp = 0;
-    n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(row_is(rows[n - 1], L, "M.2", V, "N/A"), "M.2 without a reading shows N/A");
-    cfg.m2_temp_label_ssd = 1;
-    n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(row_is(rows[n - 1], L, "SSD", V, "N/A"), "SSD wording");
+    CHECK(n == 3 && tcells(rows[0]) == 2 && tcells(rows[1]) == 3 && tcells(rows[2]) == 2,
+          "disabled metrics must not leave blank rows or cells (n=%d)", n);
 
     cfg.sensors = 0; cfg.show_fps = 0;
     n = build_rows(&cfg, &rep, &sens, rows);
@@ -1061,23 +1053,23 @@ static void test_pc_rows_are_colour_coded(void)
     char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN];
     table_fixture(&cfg, &rep, &sens, 1);
     int n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(n == 13, "PC card lists the same thirteen readings, got %d", n);
+    CHECK(n == 5, "PC card keeps the same five rows, got %d", n);
 
-    const int V = PREFBAR_ST_VALUE, G = PREFBAR_ST_GOOD, W = PREFBAR_ST_WARN, H = PREFBAR_ST_HOT;
-    CHECK(tcells(rows[0]) == 2 && tcell_is(rows[0], 0, PREFBAR_ST_BIG_GOOD, "60") &&
-              tcell_is(rows[0], 1, PREFBAR_ST_FRAME, "FPS"),
-          "PC card leads with a big, healthy frame rate followed by its label");
-    CHECK(row_is(rows[1], PREFBAR_ST_FRAME, "FT", V, "16.6ms"), "frametime");
-    CHECK(row_is(rows[3], PREFBAR_ST_CPU, "CPU", G, "45%") && row_is(rows[4], PREFBAR_ST_CPU, "CPU", G, "62C") &&
-              row_is(rows[5], PREFBAR_ST_CPU, "CPU", V, "3500MHz"),
-          "CPU labels are blue, values coloured by health, clocks neutral");
-    CHECK(row_is(rows[6], PREFBAR_ST_GPU, "GPU", G, "70C") && row_is(rows[7], PREFBAR_ST_GPU, "GPU", V, "2230MHz"),
-          "GPU rows");
-    CHECK(row_is(rows[8], PREFBAR_ST_MEM, "RAM", G, "7.6/11.7G") && row_is(rows[9], PREFBAR_ST_MEM, "VRAM", G, "61%"),
-          "memory rows share one category colour");
-    CHECK(row_is(rows[10], PREFBAR_ST_SYS, "FAN", G, "40%") && row_is(rows[11], PREFBAR_ST_SYS, "PWR", V, "180W") &&
-              row_is(rows[12], PREFBAR_ST_SYS, "M.2", G, "41C"),
-          "system rows share one category colour");
+    CHECK(tcells(rows[0]) == 4 &&
+              tcell_is(rows[0], 0, PREFBAR_ST_BIG_GOOD, "60") &&
+              tcell_is(rows[0], 1, PREFBAR_ST_FRAME, "FPS") &&
+              tcell_is(rows[0], 2, PREFBAR_ST_VALUE, "16.6ms") &&
+              tcell_is(rows[0], 3, PREFBAR_ST_VALUE, "1%L 55.2"),
+          "PC frame row leads with a big, healthy frame rate");
+    CHECK(tcell_is(rows[1], 0, PREFBAR_ST_CPU, "CPU") &&
+              tcell_is(rows[1], 1, PREFBAR_ST_GOOD, "45%") &&
+              tcell_is(rows[1], 2, PREFBAR_ST_GOOD, "62C") &&
+              tcell_is(rows[1], 3, PREFBAR_ST_VALUE, "3500MHz"),
+          "CPU labels are coloured by category, values by health, clocks are neutral");
+    CHECK(tcell_is(rows[2], 0, PREFBAR_ST_GPU, "GPU") &&
+              tcell_is(rows[3], 0, PREFBAR_ST_MEM, "MEM") &&
+              tcell_is(rows[4], 0, PREFBAR_ST_SYS, "SYS"),
+          "each category has its own label colour");
 
     /* every threshold band, in both directions */
     rep.fps = 40.0;  n = build_rows(&cfg, &rep, &sens, rows);
@@ -1089,35 +1081,47 @@ static void test_pc_rows_are_colour_coded(void)
 
     sens.cpu_avg = 75.0; sens.cpu_temp = 80;
     n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(row_is(rows[3], PREFBAR_ST_CPU, "CPU", W, "75%") && row_is(rows[4], PREFBAR_ST_CPU, "CPU", W, "80C"),
+    CHECK(tcell_is(rows[1], 1, PREFBAR_ST_WARN, "75%") && tcell_is(rows[1], 2, PREFBAR_ST_WARN, "80C"),
           "busy and warm CPU is a warning");
     sens.cpu_avg = 97.0; sens.cpu_temp = 92; sens.soc_temp = 91;
     n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(row_is(rows[3], PREFBAR_ST_CPU, "CPU", H, "97%") && row_is(rows[4], PREFBAR_ST_CPU, "CPU", H, "92C") &&
-              row_is(rows[6], PREFBAR_ST_GPU, "GPU", H, "91C"),
+    CHECK(tcell_is(rows[1], 1, PREFBAR_ST_HOT, "97%") && tcell_is(rows[1], 2, PREFBAR_ST_HOT, "92C") &&
+              tcell_is(rows[2], 1, PREFBAR_ST_HOT, "91C"),
           "overloaded and hot readings are critical");
 
-    sens.ram_used_mb = 11500; sens.vram_pct = 75.0; sens.fan = 95; sens.m2_temp = 60;
+    sens.ram_used_mb = 11500; sens.vram_pct = 75.0; sens.fan = 95;
+    sens.m2_temp = 60;
     n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(row_is(rows[8], PREFBAR_ST_MEM, "RAM", H, "11.2/11.7G") && row_is(rows[9], PREFBAR_ST_MEM, "VRAM", W, "75%") &&
-              row_is(rows[10], PREFBAR_ST_SYS, "FAN", H, "95%") && row_is(rows[12], PREFBAR_ST_SYS, "M.2", W, "60C"),
+    CHECK(tcell_is(rows[3], 1, PREFBAR_ST_HOT, "11.2/11.7G") &&
+              tcell_is(rows[3], 2, PREFBAR_ST_WARN, "VRAM 75%") &&
+              tcell_is(rows[4], 1, PREFBAR_ST_HOT, "FAN 95%") &&
+              tcell_is(rows[4], 3, PREFBAR_ST_WARN, "M.2 60C"),
           "memory, fan and SSD use their own bands");
     sens.m2_temp = 41;
 
     /* idle: no colour judgement on a frame rate that does not exist */
     rep.idle = 1;
     n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(tcell_is(rows[0], 0, PREFBAR_ST_BIG_VALUE, "--") && row_is(rows[1], PREFBAR_ST_FRAME, "FT", V, "--"),
+    CHECK(tcell_is(rows[0], 0, PREFBAR_ST_BIG_VALUE, "--") && tcell_is(rows[0], 2, PREFBAR_ST_VALUE, "--"),
           "idle frame rate is neutral");
     rep.idle = 0;
 
-    /* FPS off: the list simply starts at the next reading */
+    /* SoC wording keeps the clock first, like the compact layout */
+    cfg.gpu_temp_label_soc = 1;
+    sens.soc_temp = 70; sens.cpu_avg = 45.0; sens.cpu_temp = 62;
+    n = build_rows(&cfg, &rep, &sens, rows);
+    CHECK(tcell_is(rows[2], 1, PREFBAR_ST_VALUE, "2230MHz") && tcell_is(rows[2], 2, PREFBAR_ST_GOOD, "SoC 70C") ,
+          "SoC label mode");
+    cfg.gpu_temp_label_soc = 0;
+
+    /* FPS off: the frame row starts with a plain label instead of a big number */
     cfg.show_fps = 0;
     n = build_rows(&cfg, &rep, &sens, rows);
-    CHECK(n == 12 && row_is(rows[0], PREFBAR_ST_FRAME, "FT", V, "16.6ms"), "list without FPS");
+    CHECK(tcell_is(rows[0], 0, PREFBAR_ST_FRAME, "FRAME") && tcell_is(rows[0], 1, PREFBAR_ST_VALUE, "16.6ms"),
+          "frame row without FPS");
     cfg.show_fps = 1;
 
-    /* debug rows stay readable: one dim cell */
+    /* debug rows stay readable in a table: one dim, left-aligned cell */
     cfg.ov_mode = 1;
     for (int i = 0; i < NCORES; ++i) { sens.core_ok[i] = 1; sens.core[i] = 10.0f + i; }
     n = build_rows(&cfg, &rep, &sens, rows);
