@@ -127,7 +127,7 @@ On first start, the telemetry worker creates this file if it does not already ex
 /data/prefbar/prefbar.conf
 ```
 
-It does not overwrite an existing file. On upgrade, PrefBar adds any missing options introduced by the new version while preserving existing entries and values. Migration preserves existing values and adds missing horizontal alignment, the new `overlay_format=compact` default, per-metric visibility settings, and `gpu_temp_label=gpu` when the label option is absent. In older configurations, the new switches inherit the former grouped values: `show_fps` seeds FPS, frametime, and 1% low; `show_cpu` seeds CPU usage and CPU temperature; `show_soc_temp` seeds GPU-temperature visibility (`show_gpu_temp`, retained as the current compatibility key for the SoC sensor 0 reading); and `show_memory` seeds RAM and VRAM. Existing clock, fan, and power switches are preserved. New horizontal alignment defaults to `center`. The new metric format defaults to `compact`; existing configurations receive that setting during migration, while `overlay_format=classic` restores the previous one-metric-per-row presentation. The controller reloads the file once when a new game session is confirmed; there is no continuous polling. A failed read keeps the last successfully loaded settings until the next game session.
+It does not overwrite an existing file. On upgrade, PrefBar adds any missing options introduced by the new version while preserving existing entries and values. Migration preserves existing values and adds missing horizontal alignment, the new `overlay_format=compact` default, `text_opacity=100`, per-metric visibility settings, and `gpu_temp_label=gpu` when the label option is absent. In older configurations, the new switches inherit the former grouped values: `show_fps` seeds FPS, frametime, and 1% low; `show_cpu` seeds CPU usage and CPU temperature; `show_soc_temp` seeds GPU-temperature visibility (`show_gpu_temp`, retained as the current compatibility key for the SoC sensor 0 reading); and `show_memory` seeds RAM and VRAM. Existing clock, fan, and power switches are preserved. New horizontal alignment defaults to `center`. The new metric format defaults to `compact`; existing configurations receive that setting during migration, while `overlay_format=classic` restores the previous one-metric-per-row presentation. The controller reloads the file once when a new game session is confirmed; there is no continuous polling. A failed read keeps the last successfully loaded settings until the next game session.
 
 The parser reads simple `key=value` lines. Blank lines, comment lines beginning with `#` or `;`, and section labels such as `[overlay]` are ignored. Section labels are for readability only; keys are matched globally, not scoped to a section. Use each key once. Unknown keys and malformed/out-of-range values are ignored and the built-in default is used. Each reload reads one file snapshot, so settings from separate saves are not mixed.
 
@@ -144,10 +144,11 @@ All boolean values use `0` (off) or `1` (on).
 | `notify_sec` | Periodic performance-toast interval; zero disables periodic toasts | `0`–`3600` seconds; default `0` |
 | `overlay` | Show or hide the on-screen overlay | `0` or `1`; default `1` |
 | `text_color` | Overlay text color | `#RRGGBB`; default `#F2F2F2` |
+| `text_opacity` | Overlay text opacity; the text shadow remains controlled separately | `0`–`100` percent; default `100` |
 | `text_shadow` | Draw a text shadow | `0` or `1`; default `1` |
 | `overlay_mode` | `0` compact layout, `1` extended diagnostic rows | `0` or `1`; default `0` |
 | `overlay_font` | Text font size in pixels | `10`–`96`; default `26` |
-| `overlay_corner` | Overlay anchor: `0` top-left, `2` bottom-left | `0` or `2`; default `0` |
+| `overlay_corner` | Overlay anchor: `0` top-left, `1` top-right, `2` bottom-left, `3` bottom-right | `0`–`3`; default `0` |
 | `overlay_x` | Horizontal margin in pixels | `0`–`1800`; default `24` |
 | `overlay_y` | Vertical margin in pixels | `0`–`1000`; default `24` |
 | `overlay_format` | Metric presentation: related metrics grouped into compact rows or one metric per row | `compact` or `classic`; default `compact` |
@@ -172,6 +173,8 @@ All boolean values use `0` (off) or `1` (on).
 | `diag` | Enable diagnostic captures | `0` or `1`; default `0` in the embedded PS5 build |
 | `poll_us` | Telemetry polling interval in microseconds | `500`–`20000`; default `2000` |
 
+For vertical overlays, top-right and bottom-right align each populated row to the right screen margin. Horizontal bars continue to use `overlay_horizontal_align` for left, center, or right placement; `overlay_corner` selects their top or bottom edge.
+
 Legacy keys `show_cpu`, `show_soc_temp`, and `show_memory` are read during migration to seed the new independent switches. `gpu_temp_label` is added as `gpu` to existing configurations that do not already define it. Set it to `soc` to use the previous SoC label.
 
 Example configuration:
@@ -194,6 +197,7 @@ text_color=#F2F2F2
 text_shadow=1
 overlay_mode=0
 overlay_font=26
+# 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right
 overlay_corner=0
 overlay_x=24
 overlay_y=24

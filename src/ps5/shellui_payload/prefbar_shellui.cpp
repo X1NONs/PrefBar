@@ -174,6 +174,7 @@ struct TelemetryLayout {
     float r;
     float g;
     float b;
+    float a;
     bool shadow;
     bool horizontal;
     bool valid;
@@ -1215,8 +1216,14 @@ void prefbar_draw_text() {
     const float my = pkt.margin_y < screen_height - 10.0f
         ? pkt.margin_y : screen_height - 10.0f;
 
-    /* Bottom anchoring reserves one line in horizontal mode. */
-    const int layout_rows = (corner == PREFBAR_CORNER_BL)
+    /* Bottom anchoring reserves a row at the lower edge in either layout. */
+    const bool bottom_corner =
+        corner == PREFBAR_CORNER_BL || corner == PREFBAR_CORNER_BR;
+    /* Horizontal bars use their separate alignment setting. Right-side
+     * corner anchors apply to vertical, per-row layouts. */
+    const bool right_vertical_anchor = !horizontal &&
+        (corner == PREFBAR_CORNER_TR || corner == PREFBAR_CORNER_BR);
+    const int layout_rows = bottom_corner
         ? (horizontal ? 1 : rows)
         : 0;
     unsigned why = 0;
@@ -1227,6 +1234,7 @@ void prefbar_draw_text() {
     if (g_telemetry_layout.mx != mx || g_telemetry_layout.my != my) why |= 16u;
     if (g_telemetry_layout.r != pkt.r || g_telemetry_layout.g != pkt.g ||
         g_telemetry_layout.b != pkt.b) why |= 64u;
+    if (g_telemetry_layout.a != pkt.a) why |= 1024u;
     const bool want_shadow = (pkt.flags & PREFBAR_WIRE_FLAG_TEXT_SHADOW) != 0;
     if (g_telemetry_layout.shadow != want_shadow) why |= 128u;
     if (g_telemetry_layout.horizontal != horizontal) why |= 256u;
@@ -1258,7 +1266,7 @@ void prefbar_draw_text() {
             return;
         }
         const float line_h = static_cast<float>(font_px) * 1.3f;
-        const float y0 = (corner == PREFBAR_CORNER_BL)
+        const float y0 = bottom_corner
             ? screen_height - my - line_h * static_cast<float>(layout_rows)
             : my;
         int created = 0;
@@ -1295,7 +1303,7 @@ void prefbar_draw_text() {
                  g_row_rebuild_count, why, created, PREFBAR_ROWS, font_px, corner, rows);
         g_telemetry_layout = TelemetryLayout{
             font_px, requested_font, corner, layout_rows, mx, my,
-            screen_width, screen_height, pkt.r, pkt.g, pkt.b,
+            screen_width, screen_height, pkt.r, pkt.g, pkt.b, pkt.a,
             want_shadow, horizontal, created == PREFBAR_ROWS};
     }
 
@@ -1325,7 +1333,7 @@ void prefbar_draw_text() {
         if (set_label_text(labels[i], text))
             ++applied;
 
-        if (horizontal && text[0]) {
+        if ((horizontal || right_vertical_anchor) && text[0]) {
             float measured = 0.0f;
             if (!read_float_property(label_class, labels[i], "Width", &measured) ||
                 measured <= 0.0f) {
@@ -1336,8 +1344,10 @@ void prefbar_draw_text() {
                 }
             }
             row_width[i] = measured;
-            horizontal_text_width += measured;
-            ++horizontal_items;
+            if (horizontal) {
+                horizontal_text_width += measured;
+                ++horizontal_items;
+            }
         }
     }
 
@@ -1425,6 +1435,20 @@ void prefbar_draw_text() {
             }
             if (row_text[i] && row_text[i][0])
                 horizontal_x += row_width[i] + horizontal_gap;
+        }
+    } else if (right_vertical_anchor && label_class) {
+        /* Right-align each populated vertical row independently. Width comes
+         * from PUI after Text is updated, with a guarded estimate as fallback. */
+        for (int i = 0; i < PREFBAR_ROWS; ++i) {
+            if (!labels[i])
+                continue;
+            float row_x = screen_width - mx - row_width[i];
+            if (row_x < mx)
+                row_x = mx;
+            (void)set_property_direct(label_class, labels[i], "X", row_x);
+            if (want_shadow && shadows[i])
+                (void)set_property_direct(
+                    label_class, shadows[i], "X", row_x + 1.5f);
         }
     }
 
