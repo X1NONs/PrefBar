@@ -6,6 +6,7 @@
 #include "prefbar/horizontal_layout.hpp"
 #include "prefbar/reading_slots.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -333,6 +334,147 @@ void test_analysis_is_safe_with_odd_input() {
     CHECK(prefbar::analyze_reading("CPU: 45%", 2).extra_digits == 1, "units keep their own limit");
 }
 
+/* ---- compact/grid capacity profiles and real digit advances ------------------ */
+
+/* Measured width of a reading through the mock font: real digit advances for the
+ * digits and the rough model for everything else. The non-digit part cancels out
+ * of worst_case_width(), so this is exactly what the helper can be tested on. */
+float measured_text_width(const char* text, const float em[10], float font) {
+    float w = 0.0f;
+    for (const char* p = text; p && *p; ++p) {
+        if (*p >= '0' && *p <= '9')
+            w += em[*p - '0'];
+        else
+            w += prefbar::glyph_advance_em(static_cast<unsigned char>(*p));
+    }
+    return w * font;
+}
+
+void test_compact_and_grid_profiles_reserve_different_digit_counts() {
+    /* Compact/Classic reserve two digits for rates and percentages; grid/PC three. */
+    CHECK(prefbar::analyze_reading("CPU: 13%", 2, 2).extra_digits == 0,
+          "a two-digit percentage fills the compact reserve");
+    CHECK(prefbar::analyze_reading("CPU: 100%", 2, 2).extra_digits == 0,
+          "100%% is past the compact reserve and not padded");
+    CHECK(prefbar::analyze_reading("CPU: 100%", 2, 2).template_hash !=
+              prefbar::analyze_reading("CPU: 13%", 2, 2).template_hash,
+          "100%% gets its own slot instead of widening every percentage");
+    CHECK(prefbar::analyze_reading("CPU: 13%", 3, 3).extra_digits == 1,
+          "the grid profile still reserves three");
+    CHECK(prefbar::analyze_reading("FPS 59.9", 2, 2).extra_digits == 0,
+          "a two-digit frame rate fills the compact reserve");
+    CHECK(prefbar::analyze_reading("FPS 9.9", 2, 2).extra_digits == 1,
+          "a one-digit frame rate leaves one digit");
+    CHECK(prefbar::analyze_reading("FPS 59.9", 3, 3).extra_digits == 1,
+          "the default profile also reserves three for plain rates");
+}
+
+void test_worst_case_width_does_not_depend_on_the_value() {
+    const float em[10] = {0.62f, 0.38f, 0.52f, 0.56f, 0.60f, 0.56f, 0.59f, 0.50f, 0.60f, 0.59f};
+    prefbar::DigitAdvances digits;
+    for (int i = 0; i < 10; ++i)
+        digits.em[i] = em[i];
+    digits.finish();
+    CHECK(digits.ready, "a sane table of advances is ready");
+    CHECK(digits.max_em == 0.62f, "the widest digit is the worst case");
+
+    const auto wc = [&](const char* text, int plain, int percent) {
+        return prefbar::worst_case_width(
+            measured_text_width(text, em, 26.0f), text, 26.0f, digits, plain, percent);
+    };
+
+    const float mhz_wide = wc("3200MHz", 3, 3);
+    const float mhz_narrow = wc("2230MHz", 3, 3);
+    CHECK(std::fabs(mhz_wide - mhz_narrow) < 0.01f,
+          "'3200MHz' and '2230MHz' must reserve the same width (%.2f vs %.2f)",
+          mhz_wide, mhz_narrow);
+    const float mhz_expected =
+        (4.0f * digits.max_em + prefbar::glyph_advance_em('M') +
+         prefbar::glyph_advance_em('H') + prefbar::glyph_advance_em('z')) * 26.0f;
+    CHECK(std::fabs(mhz_wide - mhz_expected) < 0.01f,
+          "four widest digits plus 'MHz' (got %.2f, want %.2f)", mhz_wide, mhz_expected);
+
+    /* Compact padding: a one-digit percentage reserves exactly as much as a
+     * two-digit one, and a three-digit one (past the compact reserve) more. */
+    const float pct7 = wc("CPU: 7%", 2, 2);
+    const float pct42 = wc("CPU: 42%", 2, 2);
+    const float pct100 = wc("CPU: 100%", 2, 2);
+    CHECK(std::fabs(pct7 - pct42) < 0.01f,
+          "one and two digits reserve the same compact percentage (%.2f vs %.2f)", pct7, pct42);
+    CHECK(pct100 > pct42 + 1.0f, "100%% reserves more than 42%% (%.2f vs %.2f)", pct100, pct42);
+    const float pct_expected =
+        (measured_text_width("CPU: 42%", em, 26.0f) - (em[4] + em[2]) * 26.0f +
+         2.0f * digits.max_em * 26.0f);
+    CHECK(std::fabs(pct42 - pct_expected) < 0.01f,
+          "the compact percentage is two widest digits (got %.2f, want %.2f)", pct42, pct_expected);
+
+    /* Label digits ("1%L", "M.2") are not readings: they keep their real width. */
+    const float low_wide = wc("1%L 55.0", 2, 2);
+    const float low_narrow = wc("1%L 5.0", 2, 2);
+    CHECK(std::fabs(low_wide - low_narrow) < 0.01f,
+          "the '1' in '1%%L' must not be widened (%.2f vs %.2f)", low_wide, low_narrow);
+    const float low_expected =
+        (measured_text_width("1%L 55.0", em, 26.0f) - (em[5] + em[5] + em[0]) * 26.0f +
+         3.0f * digits.max_em * 26.0f);
+    CHECK(std::fabs(low_wide - low_expected) < 0.01f,
+          "only the reading digits are widened (got %.2f, want %.2f)", low_wide, low_expected);
+
+    CHECK(prefbar::worst_case_width(0.0f, nullptr, 26.0f, digits, 2, 2) == 0.0f,
+          "null text has no width");
+}
+
+void test_intra_row_gap_is_one_space() {
+    CHECK(std::fabs(prefbar::intra_row_gap(26) - 0.28f * 26.0f) < 0.01f,
+          "the gap between readings is one space (got %.2f px)", prefbar::intra_row_gap(26));
+}
+
+void test_text_width_estimate_uses_measured_digits() {
+    const float em[10] = {0.62f, 0.38f, 0.52f, 0.56f, 0.60f, 0.56f, 0.59f, 0.50f, 0.60f, 0.59f};
+    prefbar::DigitAdvances digits;
+    for (int i = 0; i < 10; ++i)
+        digits.em[i] = em[i];
+    digits.finish();
+    CHECK(std::fabs(prefbar::estimate_text_width("3200MHz", 26.0f, digits) -
+                    measured_text_width("3200MHz", em, 26.0f)) < 0.01f,
+          "the estimate must use the measured digit advances");
+    CHECK(prefbar::estimate_text_width(nullptr, 26.0f, digits) == 0.0f, "null text");
+}
+
+void test_measured_width_retargets_to_the_current_text() {
+    const float em[10] = {0.62f, 0.38f, 0.52f, 0.56f, 0.60f, 0.56f, 0.59f, 0.50f, 0.60f, 0.59f};
+    prefbar::DigitAdvances digits;
+    for (int i = 0; i < 10; ++i)
+        digits.em[i] = em[i];
+    digits.finish();
+
+    const float measured_old = measured_text_width("FPS 9.9", em, 26.0f);
+    const float exact = prefbar::retarget_measured_width(
+        measured_old, "FPS 9.9", "FPS 60.0", 26.0f, digits);
+    CHECK(std::fabs(exact - measured_text_width("FPS 60.0", em, 26.0f)) < 0.01f,
+          "same field, new digits: the retargeted width must be exact (%.2f vs %.2f)",
+          exact, measured_text_width("FPS 60.0", em, 26.0f));
+    CHECK(std::fabs(exact - measured_old) > 1.0f, "different digits really do change the width");
+
+    const float other = prefbar::retarget_measured_width(
+        measured_old, "FPS 9.9", "PWR 118W", 26.0f, digits);
+    CHECK(std::fabs(other - prefbar::estimate_text_width("PWR 118W", 26.0f, digits)) < 0.01f,
+          "another field falls back to the estimate (%.2f vs %.2f)",
+          other, prefbar::estimate_text_width("PWR 118W", 26.0f, digits));
+}
+
+void test_digit_advances_reject_unusable_measurements() {
+    prefbar::DigitAdvances zero;
+    zero.finish();
+    CHECK(!zero.ready, "zero advances are not trusted");
+
+    prefbar::DigitAdvances impossible;
+    for (int i = 0; i < 10; ++i)
+        impossible.em[i] = 0.6f;
+    impossible.em[4] = 3.0f;
+    impossible.finish();
+    CHECK(!impossible.ready, "an impossible advance is not trusted");
+}
+
 void test_headline_number_does_not_widen_the_shared_column() {
     /* headline: big | label | value     rows below: label | value */
     auto build = [](float big_slot, prefbar::TableCellOut* out) {
@@ -354,6 +496,25 @@ void test_headline_number_does_not_widen_the_shared_column() {
     CHECK(two[1].x == 50 + 10, "the label after the headline sits right after its slot");
     CHECK(two[4].x == 44 + 10, "other rows use the label column only");
 }
+
+void test_text_layouts_reserve_two_digits_for_rates_and_percentages() {
+    const auto text = [](const char* s) { return prefbar::analyze_reading(s, 2, 2); };
+    CHECK(text("CPU: 42%").extra_digits == 0 && text("FPS 59.9").extra_digits == 0 &&
+              text("1%L 55.0").extra_digits == 0 && text("VRAM 58%").extra_digits == 0,
+          "what a text row normally shows reserves nothing extra");
+    CHECK(text("CPU: 5%").extra_digits == 1, "a single digit is short by one");
+    CHECK(text("CPU: 100%").template_hash != text("CPU: 42%").template_hash &&
+              text("FPS 100.0").template_hash != text("FPS 59.9").template_hash,
+          "reaching 100 gets its own slot");
+    CHECK(text("CPU: 100%").extra_digits == 0, "and is not short of anything");
+    CHECK(text("| 3500MHz").extra_digits == 0 && text("MEM: RAM 8420/16384MB").extra_digits == 1,
+          "other units keep their limits");
+    /* the grid and PC card keep three digits */
+    CHECK(prefbar::analyze_reading("CPU: 42%").extra_digits == 1 &&
+              prefbar::analyze_reading("CPU: 42%").template_hash ==
+                  prefbar::analyze_reading("CPU: 100%").template_hash,
+          "the default profile still reserves three");
+}
 } // namespace
 
 int main() {
@@ -368,6 +529,7 @@ int main() {
     test_table_is_safe_with_bad_input();
     test_headline_number_does_not_widen_the_shared_column();
     test_capacity_follows_the_unit();
+    test_text_layouts_reserve_two_digits_for_rates_and_percentages();
     test_a_field_has_one_template_whatever_it_shows();
     test_different_fields_do_not_share_a_template();
     test_a_value_past_its_limit_gets_its_own_template();
@@ -375,6 +537,12 @@ int main() {
     test_padded_text_has_the_same_width_for_every_value();
     test_slot_table_writes_once();
     test_analysis_is_safe_with_odd_input();
+    test_compact_and_grid_profiles_reserve_different_digit_counts();
+    test_worst_case_width_does_not_depend_on_the_value();
+    test_text_width_estimate_uses_measured_digits();
+    test_intra_row_gap_is_one_space();
+    test_measured_width_retargets_to_the_current_text();
+    test_digit_advances_reject_unusable_measurements();
     test_packed_table_keeps_gaps_small_and_even();
     test_wrap_keeps_everything_on_one_line_when_it_fits();
     test_wrap_starts_a_second_line_only_when_needed();

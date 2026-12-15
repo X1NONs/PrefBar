@@ -163,8 +163,9 @@ std::atomic<std::uint64_t> g_telemetry_rx_ms{0};
 std::uint64_t g_telemetry_applied_count = 0;
 bool g_telemetry_hidden = false;
 /* One PUI label per displayed reading ("cell"). A wire row such as
- * "CPU: 45% | 62C | 3500MHz" becomes up to kMaxRowSegments cells, each with its
- * own fixed slot, so a value gaining a digit cannot push the readings after it
+ * "CPU: 45% | 62C | 3500MHz" becomes up to kMaxRowSegments cells. Compact/classic
+ * cells flow at their real text width plus one space; grid and PC cells sit in
+ * reserved columns so a value gaining a digit cannot push the readings after it
  * sideways. The names keep their historical "row" prefix. */
 constexpr int PREFBAR_CELLS = 40;
 static_assert(PREFBAR_CELLS >= PREFBAR_ROWS, "every wire row needs at least one cell");
@@ -216,7 +217,19 @@ TelemetryLayout g_telemetry_layout{};
  * measured once and never changes (see prefbar/reading_slots.hpp). */
 ::prefbar::SlotTable<128> g_slot_table{};
 float g_model_scale = 1.0f;   /* how the rough glyph model compares with the real font */
-std::uint32_t g_cell_shape_key[PREFBAR_CELLS]{};   /* shape and size last seen in each cell */
+/* Real digit advances from the console's own font, measured once with a hidden
+ * probe Label. See run_digit_probe() and HANDOFF.md section 6. */
+::prefbar::DigitAdvances g_digit_advances{};
+std::uint32_t g_digit_probe_handle{};
+int g_probe_font_px = 0;
+int g_probe_step = -1;            /* -1 idle, 0..9 awaiting that digit, 10 done */
+float g_probe_imm_width = 0.0f;   /* Width read right after the first Text set */
+bool g_probe_mode_known = false;
+bool g_width_lags = false;        /* Width describes the previous text */
+/* Text each cell showed on the previous update, so a lagging Width can be paired
+ * with the value it actually measured. */
+char g_prev_cell_text[PREFBAR_CELLS][PREFBAR_ROW_LEN]{};
+bool g_prev_cell_valid[PREFBAR_CELLS]{};
 std::atomic<bool> g_telemetry_draw_busy{false};   /* the draw routine must never run twice at once */
 int g_row_rebuild_count = 0;
 
@@ -878,6 +891,23 @@ void remove_and_release_handle(MonoObject* root, std::uint32_t& handle) {
     }
 }
 
+/* Compact/classic rows flow with their real text width. The background panel
+ * only grows to fit the widest extent seen since the last rebuild, so it never
+ * pulses as values change. */
+float g_text_panel_max_width = 0.0f;
+
+/* The digit probe is one hidden Label (alpha 0) that measures how wide each digit
+ * is drawn. It is never part of the overlay text. */
+void release_digit_probe(MonoObject* root) {
+    remove_and_release_handle(root, g_digit_probe_handle);
+    g_digit_advances = ::prefbar::DigitAdvances{};
+    g_probe_font_px = 0;
+    g_probe_step = -1;
+    g_probe_imm_width = 0.0f;
+    g_probe_mode_known = false;
+    g_width_lags = false;
+}
+
 bool set_label_text(MonoObject* label, const char* text);   /* defined below */
 
 /* Removing a widget does not visibly erase it on every firmware: on 13.40 the old copy stayed on
@@ -908,6 +938,7 @@ void prefbar_remove_rows(MonoObject* root) {
         remove_and_release_handle(root, h);
     for (auto& h : g_telemetry_shadow_handle)
         remove_and_release_handle(root, h);
+    release_digit_probe(root);
     retire_telemetry_background(root);
     g_telemetry_layout.valid = false;
     g_telemetry_applied_count = 0;
@@ -920,6 +951,7 @@ void prefbar_release_rows() {
         release_managed_handle(h);
     for (auto& h : g_telemetry_shadow_handle)
         release_managed_handle(h);
+    release_digit_probe(nullptr);
     retire_telemetry_background(nullptr);
     g_telemetry_layout.valid = false;
     g_telemetry_applied_count = 0;
@@ -1483,6 +1515,99 @@ bool set_label_text(MonoObject* label, const char* text) {
     return set_property_direct(klass, label, "Text", mono_text);
 }
 
+/* Create (or keep) the hidden digit probe for this font size. Keeping it across
+ * layout rebuilds lets a calibration survive config changes. */
+bool ensure_digit_probe(
+    MonoObject* root,
+    MonoObject* font,
+    int font_px,
+    float x,
+    float y) {
+
+    if (g_digit_probe_handle != 0 && managed_target(g_digit_probe_handle) &&
+        g_probe_font_px == font_px)
+        return true;
+
+    release_digit_probe(root);
+    g_probe_font_px = font_px;
+    MonoObject* probe = create_label(
+        "id_prefbar_probe", x, y, "", font, 0, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (!probe || !append_child(root, probe) ||
+        !replace_managed_handle(g_digit_probe_handle, probe)) {
+        g_digit_probe_handle = 0;
+        g_probe_font_px = 0;
+        log_line("prefbar: digit probe create failed; using the glyph model");
+        return false;
+    }
+    return true;
+}
+
+/* Measure the ten digit advances from the probe. Runs every frame, before the
+ * "no new packet" early return, so calibration never waits for telemetry. About
+ * eleven frames: set ten copies of a digit, read its Width on the next frame. */
+void run_digit_probe(MonoClass* label_class) {
+    if (g_probe_step >= 10 || !label_class)
+        return;   /* done, or no font/class yet */
+    MonoObject* probe = managed_target(g_digit_probe_handle);
+    if (!probe) {
+        g_digit_probe_handle = 0;
+        return;
+    }
+
+    if (g_probe_step < 0) {
+        char text[11];
+        std::memset(text, '0', 10);
+        text[10] = '\0';
+        if (!set_label_text(probe, text))
+            return;   /* PUI not ready; retry next frame */
+        float imm = 0.0f;
+        g_probe_imm_width =
+            read_float_property(label_class, probe, "Width", &imm) ? imm : 0.0f;
+        g_probe_step = 0;
+        return;
+    }
+
+    const int digit = g_probe_step;   /* 0..9 */
+    float width = 0.0f;
+    const bool have = read_float_property(label_class, probe, "Width", &width) &&
+        std::isfinite(width) && width > 0.0f;
+    g_digit_advances.em[digit] =
+        (have && g_probe_font_px > 0)
+            ? width / (10.0f * static_cast<float>(g_probe_font_px))
+            : 0.0f;
+
+    if (!g_probe_mode_known) {
+        /* Same Width right after the Text set and one frame later -> synchronous.
+         * Otherwise Width still describes the previous text. */
+        g_width_lags = !(g_probe_imm_width > 0.0f && have &&
+                         std::fabs(g_probe_imm_width - width) < 0.5f);
+        g_probe_mode_known = true;
+    }
+
+    if (digit < 9) {
+        char text[11];
+        std::memset(text, static_cast<int>('0' + digit + 1), 10);
+        text[10] = '\0';
+        (void)set_label_text(probe, text);
+        ++g_probe_step;
+        return;
+    }
+
+    g_digit_advances.finish();
+    g_probe_step = 10;
+    log_line(
+        "prefbar: digit probe em=%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f "
+        "max=%.3f mode=%s ready=%d",
+        static_cast<double>(g_digit_advances.em[0]), static_cast<double>(g_digit_advances.em[1]),
+        static_cast<double>(g_digit_advances.em[2]), static_cast<double>(g_digit_advances.em[3]),
+        static_cast<double>(g_digit_advances.em[4]), static_cast<double>(g_digit_advances.em[5]),
+        static_cast<double>(g_digit_advances.em[6]), static_cast<double>(g_digit_advances.em[7]),
+        static_cast<double>(g_digit_advances.em[8]), static_cast<double>(g_digit_advances.em[9]),
+        static_cast<double>(g_digit_advances.max_em),
+        g_width_lags ? "lag" : "sync",
+        g_digit_advances.ready ? 1 : 0);
+}
+
 std::uint64_t prefbar_now_ms() {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1634,6 +1759,14 @@ void prefbar_draw_text() {
                  kShowTelemetryStatus ? "on" : "off");
     }
 
+    /* Calibrate the digit advances every frame, even when no packet arrived: the
+     * probe must not wait for telemetry to finish. */
+    if (g_pui_image && mono_class_from_name_) {
+        MonoClass* probe_class = mono_class_from_name_(
+            g_pui_image, "Sce.PlayStation.PUI.UI2", "Label");
+        run_digit_probe(probe_class);
+    }
+
     const std::uint64_t count = g_telemetry_rx_count.load();
     const bool have_data = count != 0;
     const bool stale = !have_data ||
@@ -1781,12 +1914,14 @@ void prefbar_draw_text() {
     if (rebuild) {
         g_slot_table.clear();
         g_model_scale = 1.0f;
+        g_text_panel_max_width = 0.0f;
         g_telemetry_prev_cells = 0;
         for (int i = 0; i < PREFBAR_CELLS; ++i) {
             g_telemetry_cell_x[i] = std::nanf("");
             g_telemetry_cell_y[i] = std::nanf("");
             g_telemetry_cell_style[i] = 0xFF;
-            g_cell_shape_key[i] = 0;
+            g_prev_cell_text[i][0] = '\0';
+            g_prev_cell_valid[i] = false;
         }
         prefbar_blank_rows();
         for (auto& h : g_telemetry_row_handle)
@@ -1821,6 +1956,11 @@ void prefbar_draw_text() {
                              background_opacity);
             }
         }
+
+        /* The probe lives as long as this font size does, so a layout rebuild
+         * does not throw the calibration away. It sits above the backdrop panel
+         * and below the reading labels, and is drawn with alpha 0. */
+        (void)ensure_digit_probe(root, font, font_px, mx, y0);
 
         int created = 0;
         for (int i = 0; i < PREFBAR_CELLS; ++i) {
@@ -1995,30 +2135,39 @@ void prefbar_draw_text() {
 
     float slot[PREFBAR_CELLS]{};
     float current_width[PREFBAR_CELLS]{};   /* width of the text right now */
+    float live[PREFBAR_CELLS]{};   /* flowed text width of a compact/classic cell */
     static bool width_warning_logged = false;
 
-    /* Every reading gets a slot as wide as its worst case: its text padded to the
-     * digit count its unit can reach. That is a property of the text's shape, not
-     * of earlier values, so slots need no learning period, never relax, and never
-     * move anything. The PS5 UI font draws every digit equally wide, so a width
-     * measured for one value of a shape holds for all of them.
+    /* Two layout models share these cells:
+     * - Compact/Classic rows flow like plain text: every cell is placed at its
+     *   real measured width plus one space, which keeps the Control Center
+     *   preview's tight spacing.
+     * - Grid/PC use the reserved slot below: the reading's worst case, padded to
+     *   the digit count its unit can reach with every digit at the widest width
+     *   the console's font really draws. Slots are frozen once per template, so
+     *   columns and gaps never move. Compact/Classic keep the slot only for
+     *   horizontal wrap and font-fit decisions, where a change would visibly jump.
      *
      * Label.Width may still describe the previous text for a moment after the text
-     * changes, so a measurement is only trusted once the shape (and size) matches
-     * the previous update. Until then a rough glyph model stands in. */
-    const auto measure_cells = [&](int estimate_font) {
+     * changes. A measurement is therefore paired with the text it belongs to: the
+     * current text when Width is synchronous, the previous text when it lags. The
+     * rough glyph model stands in until the digit probe has finished. */
+    const bool measured_digits = g_digit_advances.ready;
+    const auto measure_cells = [&](int estimate_font, bool allow_freeze) {
         for (int c = 0; c < cell_count; ++c) {
             if (!labels[c])
                 continue;
             const int px = cell_font_px(c, estimate_font);
-            /* The large FPS number reserves two digits, so it stays at the card's
-             * left edge with its label beside it; other plain numbers reserve three. */
+            const bool big = table_layout && prefbar_style_is_big(cell_style[c]);
+            /* Compact/Classic reserve two digits for rates and percentages; the
+             * table layouts three. The large PC FPS number reserves two, so it
+             * stays at the card's left edge with its label beside it. */
+            const int plain_cap = big ? 2 : (table_layout ? 3 : 2);
+            const int percent_cap = table_layout ? 3 : 2;
             const ::prefbar::ReadingShape shape = ::prefbar::analyze_reading(
-                cell_text[c], table_layout && prefbar_style_is_big(cell_style[c]) ? 2 : 3);
+                cell_text[c], plain_cap, percent_cap, g_digit_advances.em);
             const std::uint32_t slot_key =
                 shape.template_hash * 31u + static_cast<std::uint32_t>(px);
-            const std::uint32_t shape_key =
-                shape.shape_hash * 31u + static_cast<std::uint32_t>(px);
 
             float measured = 0.0f;
             const bool have = read_float_property(label_class, labels[c], "Width", &measured) &&
@@ -2029,38 +2178,113 @@ void prefbar_draw_text() {
                 width_warning_logged = true;
             }
 
-            float reserved = g_slot_table.get(slot_key);
-            if (reserved <= 0.0f && have && cell_text[c][0] && g_cell_shape_key[c] == shape_key) {
-                /* Same shape as the last update: the width belongs to this text.
-                 * Add the digits it is short of, and keep the result for good. */
-                reserved = measured + static_cast<float>(shape.extra_digits) *
-                    ::prefbar::kDigitEm * static_cast<float>(px);
-                g_slot_table.set(slot_key, reserved);
-                const float model = ::prefbar::model_width(shape.padded, static_cast<float>(px));
-                if (model > 0.0f) {
-                    float ratio = reserved / model;
-                    ratio = ratio < 0.6f ? 0.6f : (ratio > 1.6f ? 1.6f : ratio);
-                    g_model_scale = 0.8f * g_model_scale + 0.2f * ratio;
+            /* Flowed width of a compact/classic cell (tables position by slots). */
+            float live_width = 0.0f;
+            if (!table_layout && cell_text[c][0]) {
+                if (allow_freeze && g_probe_mode_known && have) {
+                    if (!g_width_lags) {
+                        live_width = measured;
+                    } else {
+                        live_width = ::prefbar::retarget_measured_width(
+                            measured,
+                            g_prev_cell_valid[c] ? g_prev_cell_text[c] : nullptr,
+                            cell_text[c], static_cast<float>(px), g_digit_advances,
+                            plain_cap, percent_cap);
+                    }
+                } else {
+                    /* Width is one frame behind while the font is being fitted, or
+                     * the probe has not finished yet: use the digit-exact estimate. */
+                    live_width = ::prefbar::estimate_text_width(
+                        cell_text[c], static_cast<float>(px), g_digit_advances);
                 }
+                if (!(live_width > 0.0f))
+                    live_width = ::prefbar::model_width(
+                        cell_text[c], static_cast<float>(px)) * g_model_scale;
             }
-            g_cell_shape_key[c] = shape_key;
+            live[c] = live_width;
+
+            /* Which text does this Width describe? */
+            const char* sample = nullptr;
+            if (have && allow_freeze && measured_digits) {
+                if (!g_width_lags)
+                    sample = cell_text[c];
+                else if (g_prev_cell_valid[c])
+                    sample = g_prev_cell_text[c];
+            }
+
+            float reserved = g_slot_table.get(slot_key);
+            std::uint32_t sample_key = 0;
+            bool have_sample_key = false;
+            if (sample && sample[0]) {
+                const ::prefbar::ReadingShape sample_shape = ::prefbar::analyze_reading(
+                    sample, plain_cap, percent_cap, g_digit_advances.em);
+                sample_key = sample_shape.template_hash * 31u + static_cast<std::uint32_t>(px);
+                have_sample_key = true;
+                float frozen = g_slot_table.get(sample_key);
+                if (frozen <= 0.0f) {
+                    /* Freeze the worst case of the template the measurement really
+                     * describes, so no later value of it can change the slot. */
+                    frozen = ::prefbar::worst_case_width(
+                        measured, sample, static_cast<float>(px), g_digit_advances,
+                        plain_cap, percent_cap);
+                    g_slot_table.set(sample_key, frozen);
+                    const float model = ::prefbar::model_width(
+                        sample_shape.padded, static_cast<float>(px));
+                    if (model > 0.0f) {
+                        float ratio = frozen / model;
+                        ratio = ratio < 0.6f ? 0.6f : (ratio > 1.6f ? 1.6f : ratio);
+                        g_model_scale = 0.8f * g_model_scale + 0.2f * ratio;
+                    }
+                }
+                if (sample_key == slot_key && reserved <= 0.0f)
+                    reserved = frozen;
+            }
             if (reserved <= 0.0f)
                 reserved = ::prefbar::model_width(shape.padded, static_cast<float>(px)) * g_model_scale;
-            /* A reading past its limit still gets the room it needs. */
-            slot[c] = (have && measured > reserved) ? measured : reserved;
 
+            /* A reading past its limit still gets the room it needs, but only when
+             * the measured text is the one on screen now; otherwise a stale width
+             * from another template must not resize this slot. */
+            float slot_width = reserved;
+            if (have && have_sample_key && sample_key == slot_key &&
+                measured > slot_width + 1.5f)
+                slot_width = measured;
+            slot[c] = slot_width;
+
+            /* First ~40 cells answer the open questions in HANDOFF.md section 7. */
+            static int slot_logs = 0;
+            if (slot_logs < 40) {
+                ++slot_logs;
+                log_line(
+                    "prefbar: slot cell=%d text=\"%s\" measured=%.1f live=%.1f px=%d mode=%s reserved=%.1f",
+                    c, cell_text[c], static_cast<double>(measured),
+                    static_cast<double>(live_width), px,
+                    !measured_digits ? "model" : (g_width_lags ? "lag" : "sync"),
+                    static_cast<double>(slot_width));
+            }
         }
     };
-    measure_cells(g_telemetry_layout.font);
+    measure_cells(g_telemetry_layout.font, true);
 
     int effective_font = g_telemetry_layout.font > 0
         ? g_telemetry_layout.font : requested_font;
 
-    /* Width of one group: its cells plus the small gap between readings. */
+    /* Width of one group: its cells plus the small gap between readings. The
+     * reserved (worst-case) version drives wrap and font-fit decisions. */
     const auto group_width = [&](int g, int font) {
         float width = 0.0f;
         for (int k = 0; k < group_cells[g]; ++k)
             width += slot[group_first[g] + k];
+        if (group_cells[g] > 1)
+            width += static_cast<float>(group_cells[g] - 1) *
+                ::prefbar::intra_row_gap(font);
+        return width;
+    };
+    /* The same group when it flows: the real text width of every cell. */
+    const auto group_live_width = [&](int g, int font) {
+        float width = 0.0f;
+        for (int k = 0; k < group_cells[g]; ++k)
+            width += live[group_first[g] + k];
         if (group_cells[g] > 1)
             width += static_cast<float>(group_cells[g] - 1) *
                 ::prefbar::intra_row_gap(font);
@@ -2105,7 +2329,9 @@ void prefbar_draw_text() {
                         if (labels[c])
                             (void)set_label_text(labels[c], cell_text[c]);
                     }
-                    measure_cells(effective_font);
+                    /* Pairing is ambiguous after re-setting the text; do not
+                     * freeze from this second measurement. */
+                    measure_cells(effective_font, false);
                 } else {
                     log_line("prefbar: could not apply fitted font to every horizontal label");
                 }
@@ -2115,10 +2341,12 @@ void prefbar_draw_text() {
         }
     }
 
-    /* Resolve every cell's position from its reserved slot. */
+    /* Resolve every cell's position: tables from their slots, compact/classic from
+     * the flowed text width. text_extent_width is the widest flowed row or line. */
     float cell_x[PREFBAR_CELLS]{};
     float cell_y[PREFBAR_CELLS]{};
     bool cell_positioned[PREFBAR_CELLS]{};
+    float text_extent_width = 0.0f;
     const float intra_gap = ::prefbar::intra_row_gap(effective_font);
     /* Outer extent of a table layout, kept for the background panel. */
     bool table_bounds = false;
@@ -2130,10 +2358,10 @@ void prefbar_draw_text() {
     const float card_pad_y = pc_layout ? 10.0f : 7.0f;
     if (table_layout) {
         if (group_count > 0) {
-            /* Only the label column is shared between rows. The rest of each row is
-             * packed with one small gap, and every cell hugs its left edge, so a
-             * number gaining a digit only changes its own tail and a wide reading
-             * in one row cannot stretch the gaps of the others. */
+            /* Grid: shared columns, values right-aligned, so columns line up like
+             * the Control Center preview. PC: only the label column is shared; the
+             * rest of each row is packed with one small gap and every cell hugs its
+             * left edge, so a wide reading in one row cannot stretch the others. */
             ::prefbar::TableCellIn table_in[PREFBAR_CELLS]{};
             ::prefbar::TableCellOut table_out[PREFBAR_CELLS]{};
             std::size_t first_of[PREFBAR_ROWS]{};
@@ -2145,18 +2373,40 @@ void prefbar_draw_text() {
             for (int c = 0; c < cell_count; ++c) {
                 const int cell_px = cell_font_px(c, requested_font);
                 table_in[c].slot = slot[c];
-                table_in[c].current = current_width[c];
+                float current = current_width[c];
+                /* The grid is a real column grid like the Control Center preview:
+                 * columns are shared between rows and values hug the right edge,
+                 * so digits line up. The PC card keeps its packed, left-hugging
+                 * look. */
+                if (!pc_layout) {
+                    table_in[c].right = !prefbar_style_is_label(cell_style[c]);
+                    if (!(current > 0.0f)) {
+                        current = ::prefbar::estimate_text_width(
+                            cell_text[c], static_cast<float>(cell_px),
+                            g_digit_advances);
+                    } else if (g_width_lags) {
+                        current = ::prefbar::retarget_measured_width(
+                            current,
+                            g_prev_cell_valid[c] ? g_prev_cell_text[c] : nullptr,
+                            cell_text[c], static_cast<float>(cell_px),
+                            g_digit_advances);
+                    }
+                } else {
+                    table_in[c].right = false;   /* every cell hugs the left of its column */
+                }
+                table_in[c].current = current;
                 /* The PC card keeps its own rhythm; the grid follows the spacing setting. */
                 table_in[c].height = ::prefbar::line_pitch(
-                    cell_px, pc_layout ? ::prefbar::kSpacingTight : spacing);
-                table_in[c].right = false;   /* every cell hugs the left of its column */
+                    cell_px, pc_layout ? ::prefbar::kSpacingNormal : spacing);
                 table_in[c].own_column = prefbar_style_is_big(cell_style[c]);
             }
-            const float column_gap = static_cast<float>(requested_font) * (pc_layout ? 0.55f : 0.45f);
-            const float row_gap = pc_layout ? static_cast<float>(requested_font) * 0.08f : 0.0f;
+            /* Column gaps: 0.70 em on the grid (a little tighter than the
+             * preview's 0.85 em), 1.05 em on the PC card. */
+            const float column_gap = static_cast<float>(requested_font) * (pc_layout ? 1.05f : 0.70f);
+            const float row_gap = pc_layout ? static_cast<float>(requested_font) * 0.16f : 0.0f;
             const ::prefbar::TableExtent extent = ::prefbar::layout_table(
                 table_in, first_of, count_of, static_cast<std::size_t>(group_count),
-                column_gap, row_gap, table_out, /*pack_after_first=*/true);
+                column_gap, row_gap, table_out, /*pack_after_first=*/pc_layout);
 
             const float origin_x = right_vertical_anchor
                 ? screen_width - mx - card_pad_x - extent.width
@@ -2196,6 +2446,24 @@ void prefbar_draw_text() {
             ? screen_height - my - line_h * static_cast<float>(lines)
             : my;
 
+        /* Live line widths: the wrap/fit decisions above used the reserved
+         * widths (so groups never jump lines), but the drawn text is placed by
+         * its real width and aligned as one flowed line. */
+        float live_line_width[::prefbar::kMaxWrapLines]{};
+        bool live_line_used[::prefbar::kMaxWrapLines]{};
+        for (int g = 0; g < group_count; ++g) {
+            std::size_t line = line_of[g];
+            if (line >= ::prefbar::kMaxWrapLines)
+                line = ::prefbar::kMaxWrapLines - 1;
+            if (live_line_used[line])
+                live_line_width[line] += horizontal_gap;
+            live_line_width[line] += group_live_width(g, effective_font);
+            live_line_used[line] = true;
+        }
+        for (std::size_t l = 0; l < lines; ++l)
+            if (live_line_width[l] > text_extent_width)
+                text_extent_width = live_line_width[l];
+
         float cursor = 0.0f;
         std::size_t current_line = static_cast<std::size_t>(-1);
         for (int g = 0; g < group_count; ++g) {
@@ -2206,9 +2474,9 @@ void prefbar_draw_text() {
                 current_line = line;
                 float horizontal_x = mx;
                 if (horizontal_alignment_mode == PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_RIGHT) {
-                    horizontal_x = screen_width - mx - line_width[line];
+                    horizontal_x = screen_width - mx - live_line_width[line];
                 } else if (horizontal_alignment_mode != PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_LEFT) {
-                    horizontal_x = (screen_width - line_width[line]) * 0.5f;
+                    horizontal_x = (screen_width - live_line_width[line]) * 0.5f;
                 }
                 if (horizontal_x < mx)
                     horizontal_x = mx;
@@ -2218,7 +2486,7 @@ void prefbar_draw_text() {
                 const int c = group_first[g] + k;
                 cell_x[c] = cursor;
                 cell_y[c] = bar_y0 + line_h * static_cast<float>(line);
-                cursor += slot[c];
+                cursor += live[c];
                 if (k + 1 < group_cells[g])
                     cursor += intra_gap;
             }
@@ -2226,17 +2494,21 @@ void prefbar_draw_text() {
         }
     } else {
         for (int g = 0; g < group_count; ++g) {
-            /* Right-anchored rows align by their total reserved group width. */
+            const float row_live = group_live_width(g, effective_font);
+            if (row_live > text_extent_width)
+                text_extent_width = row_live;
+            /* Right-anchored rows end at the margin with their real text width. */
             float cursor = right_vertical_anchor
-                ? ::prefbar::right_aligned_slot_x(
-                      screen_width, mx, group_width(g, effective_font))
+                ? ::prefbar::right_aligned_slot_x(screen_width, mx, row_live)
                 : mx;
             const float row_y = y0 + line_h * static_cast<float>(group_row[g]);
             for (int k = 0; k < group_cells[g]; ++k) {
                 const int c = group_first[g] + k;
                 cell_x[c] = cursor;
                 cell_y[c] = row_y;
-                cursor += slot[c] + intra_gap;
+                cursor += live[c];
+                if (k + 1 < group_cells[g])
+                    cursor += intra_gap;
             }
         }
     }
@@ -2287,15 +2559,6 @@ void prefbar_draw_text() {
         float right = 0.0f;
         float bottom = 0.0f;
         const float cell_height = ::prefbar::line_pitch(effective_font, spacing);
-        for (int c = 0; c < cell_count; ++c) {
-            if (!labels[c] || !cell_positioned[c])
-                continue;
-            if (cell_x[c] < left) left = cell_x[c];
-            if (cell_y[c] < top) top = cell_y[c];
-            if (cell_x[c] + slot[c] > right) right = cell_x[c] + slot[c];
-            if (cell_y[c] + cell_height > bottom) bottom = cell_y[c] + cell_height;
-            have_bounds = true;
-        }
         if (table_bounds) {
             /* A table's width is its columns, not the sum of its cell slots. */
             left = table_left;
@@ -2303,6 +2566,37 @@ void prefbar_draw_text() {
             right = table_right;
             bottom = table_bottom;
             have_bounds = true;
+        } else {
+            for (int c = 0; c < cell_count; ++c) {
+                if (!labels[c] || !cell_positioned[c])
+                    continue;
+                if (cell_y[c] < top) top = cell_y[c];
+                if (cell_y[c] + cell_height > bottom) bottom = cell_y[c] + cell_height;
+                have_bounds = true;
+            }
+            if (have_bounds) {
+                /* Text flows; the backdrop only grows to fit the widest extent
+                 * seen since the last rebuild, so it does not pulse. It stays
+                 * anchored to its corner (or centred with a centred bar). */
+                if (text_extent_width > g_text_panel_max_width)
+                    g_text_panel_max_width = text_extent_width;
+                const float max_width = g_text_panel_max_width;
+                if (horizontal) {
+                    if (horizontal_alignment_mode == PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_RIGHT)
+                        left = screen_width - mx - max_width;
+                    else if (horizontal_alignment_mode != PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_LEFT)
+                        left = (screen_width - max_width) * 0.5f;
+                    else
+                        left = mx;
+                } else if (right_vertical_anchor) {
+                    left = screen_width - mx - max_width;
+                } else {
+                    left = mx;
+                }
+                if (left < mx)
+                    left = mx;
+                right = left + max_width;
+            }
         }
 
         const bool show_background = background_enabled && have_bounds;
@@ -2355,6 +2649,17 @@ void prefbar_draw_text() {
         log_line("prefbar: text applied cells=%d/%d count=%llu stale=%d banner=%d",
                  applied, cell_count, static_cast<unsigned long long>(count),
                  stale ? 1 : 0, banner ? 1 : 0);
+    /* Remember what each cell showed, once per update, after everything that
+     * pairs a lagging Width with the previous text has run. */
+    for (int c = 0; c < PREFBAR_CELLS; ++c) {
+        if (c < cell_count) {
+            std::memcpy(g_prev_cell_text[c], cell_text[c], PREFBAR_ROW_LEN);
+            g_prev_cell_valid[c] = true;
+        } else {
+            g_prev_cell_text[c][0] = '\0';
+            g_prev_cell_valid[c] = false;
+        }
+    }
     g_telemetry_applied_count = count;
     g_telemetry_hidden = stale;
 }

@@ -14,14 +14,15 @@ namespace prefbar {
 
 /*
  * Compact rows pack several readings into one string ("CPU: 45% | 62C |
- * 3500MHz"). A single PUI label cannot keep the later readings still when an
- * earlier number gains or loses a digit, so the renderer draws every reading in
- * its own label and gives each one its own reserved slot.
+ * 3500MHz"). The renderer draws every reading in its own PUI label so each can
+ * be measured and placed independently: compact/classic rows flow at the real
+ * text width plus one space, while the same split feeds the grid/PC engine whose
+ * reserved slots keep columns still.
  *
  * Splitting happens at " | ". The bar stays with the reading that follows it
- * (segment text is "| 62C"), so every separator sits at the left edge of a
- * fixed slot. At most max_segments pieces are produced; the final piece
- * keeps whatever text remains. Offsets are relative to text.
+ * (segment text is "| 62C"), so a separator is drawn as part of the next reading
+ * without an extra space before it. At most max_segments pieces are produced;
+ * the final piece keeps whatever text remains. Offsets are relative to text.
  */
 constexpr std::size_t kMaxRowSegments = 4;
 
@@ -76,9 +77,10 @@ inline float line_pitch(int font_px, unsigned spacing = kSpacingNormal) noexcept
     return static_cast<float>(font_px) * line_pitch_factor(spacing);
 }
 
-/* Gap between the readings of one row; roughly one space character. */
+/* Gap between the readings of one row: one space character, so compact rows read
+ * like plain text ("A | B") instead of with reserved gaps. */
 inline float intra_row_gap(int font_px) noexcept {
-    return static_cast<float>(font_px) * 0.24f;
+    return static_cast<float>(font_px) * 0.28f;
 }
 
 /*
