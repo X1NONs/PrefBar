@@ -8,7 +8,7 @@
   <a href="https://github.com/X1NONs/PrefBar/releases"><img src="https://img.shields.io/github/v/release/X1NONs/PrefBar?style=for-the-badge&label=release&color=007BFF" alt="Latest release"></a>
 </p>
 
-**Version 0.3.1**
+**Version 0.4.0**
 (**Active Development:** PrefBar ships almost weekly on weekends. New features, firmware fixes, and optimizations land constantly. Check the Releases tab to stay current)
 
 
@@ -44,7 +44,7 @@ The built-in performance bars available in some PS5 homebrew setups can conflict
 
 ## How to use it
 
-1. Download `Prefbar_V0.3.1.elf` from [GitHub Releases](https://github.com/X1NONs/PrefBar/releases/tag/v0.3.1).
+1. Download `Prefbar_V0.4.0.elf` from [GitHub Releases](https://github.com/X1NONs/PrefBar/releases/tag/v0.4.0).
 2. Load the payload ELF on your jailbroken PS5 using your usual payload loader.
 3. Open the **PrefBar PS5 app** from the PS5 interface. It takes you straight to PrefBar's Control Center on the console, where you can customize the overlay, preview your changes, and save your settings.
 4. Start a game. PrefBar waits for the game and ShellUI to be ready; allow a few seconds for initialization. The vertical layout normally appears at the top-left; horizontal mode is centered across the screen by default.
