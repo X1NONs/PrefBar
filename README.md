@@ -181,9 +181,9 @@ For architecture details, runtime behavior, and configuration internals, see [HO
 
 ## Support
 
-PrefBar is free software under GPL-3.0 and will stay free.
+PrefBar is free software under GPL-3.0 and will stay free either way.
 
-Tips go directly toward API credits used for PrefBar development/debugging, testing, and building new features. PrefBar stays free under GPL-3.0 either way. and every contribution is genuinely appreciated. 💙
+Tips go directly toward API credits used for PrefBar development, debugging, and building new features. Every contribution is genuinely appreciated. 💙
 
 | Network | Address |
 |---|---|
