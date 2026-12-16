@@ -4,6 +4,7 @@
  * Modifications Copyright (C) 2026 khalifa007 (SimpleFPS)
  * Modifications Copyright (C) 2026 erickdavestech
  *
+ * Modifications Copyright (C) 2026 X1NONs
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -11,6 +12,8 @@
 #include "prefbar/shellui_hook_protocol.hpp"
 #include "prefbar/telemetry_wire.h"
 #include "prefbar/touchpad_toggle.hpp"
+#include "prefbar/horizontal_layout.hpp"
+#include "prefbar/reading_slots.hpp"
 
 extern "C" {
 int scePadOpen(int user_id, int type, int index, const void* param);
@@ -27,6 +30,7 @@ int sceUserServiceGetForegroundUser(int* user_id);
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <netinet/in.h>
@@ -142,8 +146,6 @@ std::atomic_bool g_runtime_ready{false};
 
 int g_receiver_fd = -1;
 
-constexpr const char* kLabelId = "id_prefbar_label";
-constexpr const char* kValueId = "id_prefbar_value";
 
 /* ---- PrefBar overlay: rows arrive over loopback UDP from the telemetry
  * worker inside the controller. The receiver publishes packets under
@@ -160,8 +162,36 @@ std::atomic<std::uint64_t> g_telemetry_rx_count{0};
 std::atomic<std::uint64_t> g_telemetry_rx_ms{0};
 std::uint64_t g_telemetry_applied_count = 0;
 bool g_telemetry_hidden = false;
-std::uint32_t g_telemetry_row_handle[PREFBAR_ROWS]{};
-std::uint32_t g_telemetry_shadow_handle[PREFBAR_ROWS]{};
+/* One PUI label per displayed reading ("cell"). A wire row such as
+ * "CPU: 45% | 62C | 3500MHz" becomes up to kMaxRowSegments cells. Compact/classic
+ * cells flow at their real text width plus one space; grid and PC cells sit in
+ * reserved columns so a value gaining a digit cannot push the readings after it
+ * sideways. The names keep their historical "row" prefix. */
+constexpr int PREFBAR_CELLS = 40;
+static_assert(PREFBAR_CELLS >= PREFBAR_ROWS, "every wire row needs at least one cell");
+std::uint32_t g_telemetry_row_handle[PREFBAR_CELLS]{};
+std::uint32_t g_telemetry_shadow_handle[PREFBAR_CELLS]{};
+int g_telemetry_prev_cells = 0;
+float g_telemetry_cell_x[PREFBAR_CELLS]{};
+float g_telemetry_cell_y[PREFBAR_CELLS]{};
+/* Style last applied to each label's colour and font (0xFF = unknown). */
+std::uint8_t g_telemetry_cell_style[PREFBAR_CELLS]{};
+std::uint32_t g_telemetry_background_handle{};
+std::uint64_t g_telemetry_background_retry_after_ms{};
+/* What the shared background panel was last told, so PUI is only touched when
+ * something changes and a hidden panel is never left half-configured. */
+struct BackgroundState {
+    bool known;
+    bool shown;
+    float x, y, width, height;
+    float opacity;
+    std::uint64_t applied_ms;   /* when the properties were last sent to PUI */
+};
+BackgroundState g_background_state{};
+/* PC card accent strip: a second, narrow panel drawn along the card's left edge. */
+std::uint32_t g_telemetry_accent_handle{};
+BackgroundState g_accent_state{};
+std::uint64_t g_telemetry_accent_retry_after_ms{};
 struct TelemetryLayout {
     int font;
     int requested_font;
@@ -174,11 +204,32 @@ struct TelemetryLayout {
     float r;
     float g;
     float b;
+    float a;
+    int background_opacity;
+    bool background_enabled;
     bool shadow;
     bool horizontal;
+    int layout;
     bool valid;
 };
 TelemetryLayout g_telemetry_layout{};
+/* Width of each reading's worst case, by text shape and font size. A slot is
+ * measured once and never changes (see prefbar/reading_slots.hpp). */
+::prefbar::SlotTable<128> g_slot_table{};
+float g_model_scale = 1.0f;   /* how the rough glyph model compares with the real font */
+/* Real digit advances from the console's own font, measured once with a hidden
+ * probe Label. See run_digit_probe() and HANDOFF.md section 6. */
+::prefbar::DigitAdvances g_digit_advances{};
+std::uint32_t g_digit_probe_handle{};
+int g_probe_font_px = 0;
+int g_probe_step = -1;            /* -1 idle, 0..9 awaiting that digit, 10 done */
+float g_probe_imm_width = 0.0f;   /* Width read right after the first Text set */
+bool g_probe_mode_known = false;
+bool g_width_lags = false;        /* Width describes the previous text */
+/* Text each cell showed on the previous update, so a lagging Width can be paired
+ * with the value it actually measured. */
+char g_prev_cell_text[PREFBAR_CELLS][PREFBAR_ROW_LEN]{};
+bool g_prev_cell_valid[PREFBAR_CELLS]{};
 std::atomic<bool> g_telemetry_draw_busy{false};   /* the draw routine must never run twice at once */
 int g_row_rebuild_count = 0;
 
@@ -471,6 +522,7 @@ bool wait_for_native_hook_ack(
     ShellUiHookAck& ack) noexcept;
 
 void log_line(const char* fmt, ...);
+std::uint64_t prefbar_now_ms();
 MonoImage* open_image(const char* path);
 
 bool probe_hook_bytes(
@@ -767,13 +819,6 @@ bool set_label_font(MonoClass* label_class, MonoObject* label, MonoObject* font)
            set_property_object(label_class, label, "Font", font);
 }
 
-float estimated_label_width(const char* text, int font_px) {
-    return text
-        ? static_cast<float>(std::strlen(text)) *
-              static_cast<float>(font_px) * 0.62f
-        : 0.0f;
-}
-
 MonoObject* managed_target(std::uint32_t handle) {
     return handle != 0 && mono_gchandle_get_target_
         ? mono_gchandle_get_target_(handle)
@@ -846,6 +891,23 @@ void remove_and_release_handle(MonoObject* root, std::uint32_t& handle) {
     }
 }
 
+/* Compact/classic rows flow with their real text width. The background panel
+ * only grows to fit the widest extent seen since the last rebuild, so it never
+ * pulses as values change. */
+float g_text_panel_max_width = 0.0f;
+
+/* The digit probe is one hidden Label (alpha 0) that measures how wide each digit
+ * is drawn. It is never part of the overlay text. */
+void release_digit_probe(MonoObject* root) {
+    remove_and_release_handle(root, g_digit_probe_handle);
+    g_digit_advances = ::prefbar::DigitAdvances{};
+    g_probe_font_px = 0;
+    g_probe_step = -1;
+    g_probe_imm_width = 0.0f;
+    g_probe_mode_known = false;
+    g_width_lags = false;
+}
+
 bool set_label_text(MonoObject* label, const char* text);   /* defined below */
 
 /* Removing a widget does not visibly erase it on every firmware: on 13.40 the old copy stayed on
@@ -861,6 +923,12 @@ void prefbar_blank_rows() {
     }
 }
 
+constexpr float kAccentRed = 0.42f;
+constexpr float kAccentGreen = 0.55f;
+constexpr float kAccentBlue = 1.0f;
+
+void retire_telemetry_background(MonoObject* root);   /* defined with the panel code */
+
 void prefbar_remove_rows(MonoObject* root) {
     static int logged = 0;
     if (logged++ < 10)
@@ -870,6 +938,8 @@ void prefbar_remove_rows(MonoObject* root) {
         remove_and_release_handle(root, h);
     for (auto& h : g_telemetry_shadow_handle)
         remove_and_release_handle(root, h);
+    release_digit_probe(root);
+    retire_telemetry_background(root);
     g_telemetry_layout.valid = false;
     g_telemetry_applied_count = 0;
     g_telemetry_hidden = false;
@@ -881,6 +951,8 @@ void prefbar_release_rows() {
         release_managed_handle(h);
     for (auto& h : g_telemetry_shadow_handle)
         release_managed_handle(h);
+    release_digit_probe(nullptr);
+    retire_telemetry_background(nullptr);
     g_telemetry_layout.valid = false;
     g_telemetry_applied_count = 0;
     g_telemetry_hidden = false;
@@ -954,6 +1026,33 @@ bool set_property_object(
     return exception == nullptr;
 }
 
+template <typename T>
+bool set_property_direct_fallback(
+    MonoClass* primary,
+    MonoClass* fallback,
+    MonoObject* instance,
+    const char* name,
+    T value) {
+
+    if (set_property_direct(primary, instance, name, value))
+        return true;
+    return fallback && fallback != primary &&
+        set_property_direct(fallback, instance, name, value);
+}
+
+bool set_property_object_fallback(
+    MonoClass* primary,
+    MonoClass* fallback,
+    MonoObject* instance,
+    const char* name,
+    MonoObject* value) {
+
+    if (set_property_object(primary, instance, name, value))
+        return true;
+    return fallback && fallback != primary &&
+        set_property_object(fallback, instance, name, value);
+}
+
 MonoObject* create_font(int size) {
     MonoClass* klass = mono_class_from_name_(
         g_pui_image,
@@ -998,6 +1097,348 @@ MonoObject* create_color(float r, float g, float b, float a) {
     auto fn = reinterpret_cast<void (*)(void*, float, float, float, float)>(thunk);
     fn(real, r, g, b, a);
     return reinterpret_cast<MonoObject*>(real);
+}
+
+void log_background_factory_failure(const char* reason) {
+    static unsigned int logged = 0;
+    if (logged++ < 5)
+        log_line("prefbar: background Panel factory failed: %s", reason);
+}
+
+bool background_property_exists(
+    MonoClass* primary, MonoClass* fallback, const char* name) {
+
+    return property_setter(primary, name) != nullptr ||
+        (fallback && fallback != primary &&
+         property_setter(fallback, name) != nullptr);
+}
+
+/* Check that a property getter can be invoked and returned a value. Do not
+ * copy raw bytes from an unknown boxed Mono type: bools, integers and enums
+ * do not all have an eight-byte payload. */
+bool read_property_status(
+    MonoClass* primary,
+    MonoClass* fallback,
+    MonoObject* instance,
+    const char* name) {
+
+    if (!instance)
+        return false;
+    MonoMethod* getter = property_getter(primary, name);
+    if (!getter && fallback && fallback != primary)
+        getter = property_getter(fallback, name);
+    return getter && invoke(getter, instance) != nullptr;
+}
+
+/* One-time report of which Panel/Widget background properties this PUI build
+ * really exposes (G = getter, S = setter). */
+void log_background_property_probe(MonoClass* panel_class, MonoClass* widget_class) {
+    static bool logged = false;
+    if (logged)
+        return;
+    logged = true;
+
+    static const char* const kNames[] = {
+        "Name", "X", "Y", "Width", "Height", "Visible", "Visibility", "Alpha",
+        "Opacity", "BackgroundColor", "BackgroundStyle", "BackgroundOpacity",
+        "BackgroundVisibility", "BackgroundImage", "Color", "Anchors", "Padding",
+    };
+    char line[512];
+    std::size_t used = 0;
+    line[0] = '\0';
+    for (const char* name : kNames) {
+        const bool get =
+            property_getter(panel_class, name) != nullptr ||
+            (widget_class && property_getter(widget_class, name) != nullptr);
+        const bool set = background_property_exists(panel_class, widget_class, name);
+        const int n = std::snprintf(
+            line + used, sizeof(line) - used, "%s%s=%s%s",
+            used ? " " : "", name, get ? "G" : "-", set ? "S" : "-");
+        if (n < 0 || static_cast<std::size_t>(n) >= sizeof(line) - used)
+            break;
+        used += static_cast<std::size_t>(n);
+    }
+    log_line("prefbar: background Panel property probe: %s", line);
+}
+
+void log_background_state(
+    const char* stage,
+    MonoClass* panel_class,
+    MonoClass* widget_class,
+    MonoObject* panel) {
+
+    static unsigned int logged = 0;
+    if (logged++ >= 6)
+        return;
+
+    static const char* const kNames[] = {
+        "BackgroundStyle", "BackgroundOpacity", "BackgroundVisibility",
+    };
+    char line[256];
+    std::size_t used = 0;
+    line[0] = '\0';
+    for (const char* name : kNames) {
+        const bool ok = read_property_status(
+            panel_class, widget_class, panel, name);
+        const int n = std::snprintf(
+            line + used, sizeof(line) - used, "%s%s=%s",
+            used ? " " : "", name, ok ? "getter-ok" : "n/a");
+        if (n < 0 || static_cast<std::size_t>(n) >= sizeof(line) - used)
+            break;
+        used += static_cast<std::size_t>(n);
+    }
+    log_line("prefbar: background Panel state %s: %s", stage, line);
+}
+
+MonoObject* create_telemetry_background_panel(
+    float opacity,
+    const char* panel_name = "id_prefbar_background",
+    float red = 0.0f,
+    float green = 0.0f,
+    float blue = 0.0f) {
+    MonoClass* klass = mono_class_from_name_(
+        g_pui_image,
+        "Sce.PlayStation.PUI.UI2",
+        "Panel");
+    if (!klass) {
+        log_background_factory_failure("Sce.PlayStation.PUI.UI2.Panel class unavailable");
+        return nullptr;
+    }
+
+    MonoClass* widget_class = mono_class_from_name_(
+        g_pui_image,
+        "Sce.PlayStation.PUI.UI2",
+        "Widget");
+
+    MonoObject* panel = mono_object_new_(g_domain, klass);
+    if (!panel) {
+        log_background_factory_failure("mono_object_new returned null");
+        return nullptr;
+    }
+    mono_runtime_object_init_(panel);
+    log_background_property_probe(klass, widget_class);
+    log_background_state("defaults", klass, widget_class, panel);
+
+    /* Geometry is the only hard requirement. Appearance properties are
+     * best-effort because PUI differs between firmware builds. */
+    MonoString* name = mono_string_new_(g_domain, panel_name);
+    const bool name_ok = name && set_property_direct_fallback(
+        klass, widget_class, panel, "Name", name);
+    const bool x_ok = set_property_direct_fallback(
+        klass, widget_class, panel, "X", 0.0f);
+    const bool y_ok = set_property_direct_fallback(
+        klass, widget_class, panel, "Y", 0.0f);
+    const bool width_ok = set_property_direct_fallback(
+        klass, widget_class, panel, "Width", 1.0f);
+    const bool height_ok = set_property_direct_fallback(
+        klass, widget_class, panel, "Height", 1.0f);
+
+    /* Prefer the explicit opacity property. If absent or rejected, use the
+     * UIColor alpha instead, never applying the same opacity twice. */
+    const bool has_opacity_property = background_property_exists(
+        klass, widget_class, "BackgroundOpacity");
+    MonoObject* black = create_color(
+        red, green, blue, has_opacity_property ? 1.0f : opacity);
+    bool color_ok = black && set_property_object_fallback(
+        klass, widget_class, panel, "BackgroundColor", black);
+    bool opacity_ok = !has_opacity_property ||
+        set_property_direct_fallback(
+            klass, widget_class, panel, "BackgroundOpacity", opacity);
+    if (has_opacity_property && !opacity_ok) {
+        MonoObject* alpha_fallback = create_color(0.0f, 0.0f, 0.0f, opacity);
+        if (alpha_fallback) {
+            color_ok = set_property_object_fallback(
+                klass, widget_class, panel, "BackgroundColor", alpha_fallback);
+        }
+    }
+
+    /* BackgroundStyle is optional on some PUI builds. */
+    const bool style_ok = set_property_direct_fallback(
+        klass, widget_class, panel, "BackgroundStyle", 1);
+    if (!style_ok) {
+        static unsigned int style_warnings = 0;
+        if (style_warnings++ < 3)
+            log_line("prefbar: optional BackgroundStyle setter unavailable; retaining PUI default");
+    }
+
+    log_background_state("configured", klass, widget_class, panel);
+
+    if (!x_ok || !y_ok || !width_ok || !height_ok) {
+        log_background_factory_failure(
+            "required geometry setter failed (see per-property flags below)");
+        static unsigned int detail_warnings = 0;
+        if (detail_warnings++ < 5) {
+            log_line(
+                "prefbar: background Panel property flags "
+                "Name=%d X=%d Y=%d Width=%d Height=%d Color=%d Style=%d Opacity=%d",
+                name_ok, x_ok, y_ok, width_ok, height_ok, color_ok,
+                style_ok, opacity_ok);
+        }
+        return nullptr;
+    }
+
+    if (!name_ok || !color_ok || !opacity_ok) {
+        static unsigned int soft_warnings = 0;
+        if (soft_warnings++ < 3)
+            log_line(
+                "prefbar: background Panel created with optional setters missing "
+                "Name=%d Color=%d Style=%d Opacity=%d",
+                name_ok, color_ok, style_ok, opacity_ok);
+    }
+
+    return panel;
+}
+
+/* Colours of the table layouts. The PC card owns its palette; the grid only dims
+ * labels and otherwise follows the user's text colour. */
+struct Rgb {
+    float r, g, b;
+};
+
+Rgb table_style_color(std::uint8_t style, bool pc, float user_r, float user_g, float user_b) {
+    switch (style) {
+    case PREFBAR_ST_GOOD:
+    case PREFBAR_ST_BIG_GOOD: return {0.42f, 0.90f, 0.52f};
+    case PREFBAR_ST_WARN:
+    case PREFBAR_ST_BIG_WARN: return {1.00f, 0.78f, 0.28f};
+    case PREFBAR_ST_HOT:
+    case PREFBAR_ST_BIG_HOT: return {1.00f, 0.36f, 0.34f};
+    case PREFBAR_ST_CPU: return {0.45f, 0.70f, 1.00f};
+    case PREFBAR_ST_GPU: return {0.38f, 0.90f, 0.74f};
+    case PREFBAR_ST_MEM: return {0.78f, 0.60f, 1.00f};
+    case PREFBAR_ST_SYS: return {1.00f, 0.66f, 0.38f};
+    case PREFBAR_ST_FRAME: return {0.72f, 0.76f, 0.82f};
+    case PREFBAR_ST_LABEL:
+    case PREFBAR_ST_UNIT:
+        return pc ? Rgb{0.62f, 0.66f, 0.73f}
+                  : Rgb{user_r * 0.62f, user_g * 0.62f, user_b * 0.62f};
+    default:   /* VALUE, BIG_VALUE and unstyled cells */
+        return pc ? Rgb{0.96f, 0.97f, 0.99f} : Rgb{user_r, user_g, user_b};
+    }
+}
+
+bool set_background_opacity(
+    MonoClass* panel_class, MonoClass* widget_class, MonoObject* panel, float opacity,
+    float red, float green, float blue) {
+
+    /* Same rule as at creation: BackgroundOpacity when this build has it,
+     * otherwise the colour's own alpha. The colour must be the panel's own:
+     * the PC accent strip is blue, the backdrop is black. */
+    if (background_property_exists(panel_class, widget_class, "BackgroundOpacity"))
+        return set_property_direct_fallback(
+            panel_class, widget_class, panel, "BackgroundOpacity", opacity);
+    MonoObject* color = create_color(red, green, blue, opacity);
+    return color && set_property_object_fallback(
+        panel_class, widget_class, panel, "BackgroundColor", color);
+}
+
+/* Place and show/hide the shared background. Only values that changed are
+ * sent to PUI. Hiding also collapses the panel and drops its opacity to zero,
+ * so a firmware that ignores one of the three still draws nothing. */
+bool update_telemetry_background(
+    MonoObject* panel,
+    bool show,
+    float x,
+    float y,
+    float width,
+    float height,
+    float opacity,
+    BackgroundState* state_override = nullptr,
+    float red = 0.0f,
+    float green = 0.0f,
+    float blue = 0.0f) {
+
+    MonoClass* panel_class = mono_class_from_name_(
+        g_pui_image, "Sce.PlayStation.PUI.UI2", "Panel");
+    MonoClass* widget_class = mono_class_from_name_(
+        g_pui_image, "Sce.PlayStation.PUI.UI2", "Widget");
+    if (!panel || !panel_class)
+        return false;
+
+    if (!show) {
+        x = 0.0f;
+        y = 0.0f;
+        width = 1.0f;
+        height = 1.0f;
+        opacity = 0.0f;
+    }
+
+    BackgroundState& st = state_override ? *state_override : g_background_state;
+    /* Re-send everything about once a second even when nothing changed, so a
+     * panel that PUI reset or redrew behind our back repairs itself. */
+    const std::uint64_t now_ms = prefbar_now_ms();
+    const bool first = !st.known || now_ms - st.applied_ms >= 1000U;
+    const bool geometry_changed = first || st.x != x || st.y != y ||
+        st.width != width || st.height != height;
+    const bool opacity_changed = first || st.opacity != opacity;
+    const bool visibility_changed = first || st.shown != show;
+    if (!geometry_changed && !opacity_changed && !visibility_changed)
+        return true;
+
+    const auto set_visibility = [&]() {
+        bool ok = false;
+        /* Either property may be the one this build honours; both are harmless. */
+        ok |= set_property_direct_fallback(
+            panel_class, widget_class, panel, "BackgroundVisibility", show);
+        ok |= set_property_direct_fallback(
+            panel_class, widget_class, panel, "Visible", show);
+        return ok;
+    };
+
+    bool geometry_ok = true;
+    bool visibility_ok = true;
+    if (!show && visibility_changed)
+        visibility_ok = set_visibility();
+    if (opacity_changed)
+        (void)set_background_opacity(panel_class, widget_class, panel, opacity, red, green, blue);
+    if (geometry_changed) {
+        geometry_ok &= set_property_direct_fallback(
+            panel_class, widget_class, panel, "X", x);
+        geometry_ok &= set_property_direct_fallback(
+            panel_class, widget_class, panel, "Y", y);
+        geometry_ok &= set_property_direct_fallback(
+            panel_class, widget_class, panel, "Width", width);
+        geometry_ok &= set_property_direct_fallback(
+            panel_class, widget_class, panel, "Height", height);
+    }
+    if (show && visibility_changed)
+        visibility_ok = set_visibility();
+
+    st = BackgroundState{true, show, x, y, width, height, opacity, now_ms};
+
+    static unsigned int shown_logs = 0;
+    if (show && shown_logs++ < 4) {
+        log_line(
+            "prefbar: background Panel shown x=%.0f y=%.0f w=%.0f h=%.0f "
+            "geometry=%d visibility=%d",
+            static_cast<double>(x), static_cast<double>(y),
+            static_cast<double>(width), static_cast<double>(height),
+            geometry_ok, visibility_ok);
+        log_background_state("shown", panel_class, widget_class, panel);
+    }
+    return geometry_ok;
+}
+
+/* Never drop the panel while it is still drawn: removal does not visibly
+ * erase widgets on every firmware, so hide it first. */
+void retire_telemetry_background(MonoObject* root) {
+    MonoObject* panel = managed_target(g_telemetry_background_handle);
+    if (panel) {
+        g_background_state = BackgroundState{};   /* force every property out */
+        (void)update_telemetry_background(panel, false, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
+    }
+    remove_and_release_handle(root, g_telemetry_background_handle);
+    g_background_state = BackgroundState{};
+
+    MonoObject* accent = managed_target(g_telemetry_accent_handle);
+    if (accent) {
+        g_accent_state = BackgroundState{};
+        (void)update_telemetry_background(
+            accent, false, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, &g_accent_state,
+            kAccentRed, kAccentGreen, kAccentBlue);
+    }
+    remove_and_release_handle(root, g_telemetry_accent_handle);
+    g_accent_state = BackgroundState{};
 }
 
 MonoObject* create_label(
@@ -1074,11 +1515,198 @@ bool set_label_text(MonoObject* label, const char* text) {
     return set_property_direct(klass, label, "Text", mono_text);
 }
 
+/* Create (or keep) the hidden digit probe for this font size. Keeping it across
+ * layout rebuilds lets a calibration survive config changes. */
+bool ensure_digit_probe(
+    MonoObject* root,
+    MonoObject* font,
+    int font_px,
+    float x,
+    float y) {
+
+    if (g_digit_probe_handle != 0 && managed_target(g_digit_probe_handle) &&
+        g_probe_font_px == font_px)
+        return true;
+
+    release_digit_probe(root);
+    g_probe_font_px = font_px;
+    MonoObject* probe = create_label(
+        "id_prefbar_probe", x, y, "", font, 0, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (!probe || !append_child(root, probe) ||
+        !replace_managed_handle(g_digit_probe_handle, probe)) {
+        g_digit_probe_handle = 0;
+        g_probe_font_px = 0;
+        log_line("prefbar: digit probe create failed; using the glyph model");
+        return false;
+    }
+    return true;
+}
+
+/* Measure the ten digit advances from the probe. Runs every frame, before the
+ * "no new packet" early return, so calibration never waits for telemetry. About
+ * eleven frames: set ten copies of a digit, read its Width on the next frame. */
+void run_digit_probe(MonoClass* label_class) {
+    if (g_probe_step >= 10 || !label_class)
+        return;   /* done, or no font/class yet */
+    MonoObject* probe = managed_target(g_digit_probe_handle);
+    if (!probe) {
+        g_digit_probe_handle = 0;
+        return;
+    }
+
+    if (g_probe_step < 0) {
+        char text[11];
+        std::memset(text, '0', 10);
+        text[10] = '\0';
+        if (!set_label_text(probe, text))
+            return;   /* PUI not ready; retry next frame */
+        float imm = 0.0f;
+        g_probe_imm_width =
+            read_float_property(label_class, probe, "Width", &imm) ? imm : 0.0f;
+        g_probe_step = 0;
+        return;
+    }
+
+    const int digit = g_probe_step;   /* 0..9 */
+    float width = 0.0f;
+    const bool have = read_float_property(label_class, probe, "Width", &width) &&
+        std::isfinite(width) && width > 0.0f;
+    g_digit_advances.em[digit] =
+        (have && g_probe_font_px > 0)
+            ? width / (10.0f * static_cast<float>(g_probe_font_px))
+            : 0.0f;
+
+    if (!g_probe_mode_known) {
+        /* Same Width right after the Text set and one frame later -> synchronous.
+         * Otherwise Width still describes the previous text. */
+        g_width_lags = !(g_probe_imm_width > 0.0f && have &&
+                         std::fabs(g_probe_imm_width - width) < 0.5f);
+        g_probe_mode_known = true;
+    }
+
+    if (digit < 9) {
+        char text[11];
+        std::memset(text, static_cast<int>('0' + digit + 1), 10);
+        text[10] = '\0';
+        (void)set_label_text(probe, text);
+        ++g_probe_step;
+        return;
+    }
+
+    g_digit_advances.finish();
+    g_probe_step = 10;
+    log_line(
+        "prefbar: digit probe em=%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f "
+        "max=%.3f mode=%s ready=%d",
+        static_cast<double>(g_digit_advances.em[0]), static_cast<double>(g_digit_advances.em[1]),
+        static_cast<double>(g_digit_advances.em[2]), static_cast<double>(g_digit_advances.em[3]),
+        static_cast<double>(g_digit_advances.em[4]), static_cast<double>(g_digit_advances.em[5]),
+        static_cast<double>(g_digit_advances.em[6]), static_cast<double>(g_digit_advances.em[7]),
+        static_cast<double>(g_digit_advances.em[8]), static_cast<double>(g_digit_advances.em[9]),
+        static_cast<double>(g_digit_advances.max_em),
+        g_width_lags ? "lag" : "sync",
+        g_digit_advances.ready ? 1 : 0);
+}
+
 std::uint64_t prefbar_now_ms() {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<std::uint64_t>(ts.tv_sec) * 1000u +
            static_cast<std::uint64_t>(ts.tv_nsec) / 1000000u;
+}
+
+/* If the first Panel creation fails, recover it without rebuilding telemetry
+ * labels. The new Panel is appended first; existing labels are then re-appended
+ * so the translucent background remains underneath the text widgets. */
+bool reappend_telemetry_widgets_after_background(MonoObject* root) {
+    if (!root)
+        return false;
+
+    MonoObject* widgets[PREFBAR_CELLS * 2]{};
+    int count = 0;
+    for (int i = 0; i < PREFBAR_CELLS; ++i) {
+        MonoObject* shadow = managed_target(g_telemetry_shadow_handle[i]);
+        MonoObject* label = managed_target(g_telemetry_row_handle[i]);
+        if (shadow)
+            widgets[count++] = shadow;
+        if (label)
+            widgets[count++] = label;
+    }
+
+    int removed = 0;
+    for (; removed < count; ++removed) {
+        if (!remove_child(root, widgets[removed])) {
+            for (int i = 0; i < removed; ++i)
+                (void)append_child(root, widgets[i]);
+            return false;
+        }
+    }
+
+    bool appended = true;
+    for (int i = 0; i < count; ++i)
+        appended &= append_child(root, widgets[i]);
+    return appended;
+}
+
+/* The PC card's accent strip. It sits at the card's outer edge, clear of the
+ * text, so unlike the backdrop it does not need to stay below the labels. A
+ * missing strip never affects the rest of the overlay. */
+void ensure_telemetry_accent(MonoObject* root) {
+    if (!root || managed_target(g_telemetry_accent_handle))
+        return;
+    const std::uint64_t now = prefbar_now_ms();
+    if (now < g_telemetry_accent_retry_after_ms)
+        return;
+    g_telemetry_accent_retry_after_ms = now + 3000U;
+
+    MonoObject* strip = create_telemetry_background_panel(
+        1.0f, "id_prefbar_accent", kAccentRed, kAccentGreen, kAccentBlue);
+    if (!strip)
+        return;
+    if (!append_child(root, strip)) {
+        log_line("prefbar: accent Panel AppendChild failed; the card is drawn without it");
+        return;
+    }
+    if (!replace_managed_handle(g_telemetry_accent_handle, strip)) {
+        (void)remove_child(root, strip);
+        return;
+    }
+    g_accent_state = BackgroundState{};
+    g_telemetry_accent_retry_after_ms = 0;
+}
+
+void retry_missing_telemetry_background(MonoObject* root, float opacity) {
+    if (!root || managed_target(g_telemetry_background_handle))
+        return;
+
+    const std::uint64_t now = prefbar_now_ms();
+    if (now < g_telemetry_background_retry_after_ms)
+        return;
+    g_telemetry_background_retry_after_ms = now + 1000U;
+
+    MonoObject* panel = create_telemetry_background_panel(opacity);
+    if (!panel)
+        return;
+
+    if (!append_child(root, panel)) {
+        log_line("prefbar: background Panel recovery AppendChild failed");
+        return;
+    }
+    if (!replace_managed_handle(g_telemetry_background_handle, panel)) {
+        (void)remove_child(root, panel);
+        log_line("prefbar: background Panel recovery handle registration failed");
+        return;
+    }
+    g_background_state = BackgroundState{};
+    if (!reappend_telemetry_widgets_after_background(root)) {
+        retire_telemetry_background(root);
+        g_telemetry_background_retry_after_ms = now + 3000U;
+        log_line("prefbar: background Panel recovery could not restore text widget order");
+        return;
+    }
+
+    g_telemetry_background_retry_after_ms = 0;
+    log_line("prefbar: background Panel recovered without rebuilding telemetry rows");
 }
 
 /* receiver thread: validate, sanitise, publish */
@@ -1104,12 +1732,9 @@ void prefbar_ingest(const unsigned char* buf, long n) {
                  accepted, static_cast<unsigned long long>(pkt.sequence), pkt.rows);
     for (int i = 0; i < PREFBAR_ROWS; ++i) {
         char* t = pkt.text[i];
-        t[PREFBAR_ROW_LEN - 1] = '\0';
-        for (char* c = t; *c; ++c) {
-            const unsigned char u = static_cast<unsigned char>(*c);
-            if (u < 0x20 || u > 0x7e)
-                *c = ' ';   /* labels are single-line ASCII */
-        }
+        /* Labels are single-line ASCII; table layouts also keep the cell
+         * separator and style bytes. */
+        prefbar_sanitize_row(t, PREFBAR_ROW_LEN, pkt.layout != PREFBAR_LAYOUT_TEXT);
     }
     pthread_mutex_lock(&g_telemetry_mutex);
     g_telemetry_packet = pkt;
@@ -1134,6 +1759,14 @@ void prefbar_draw_text() {
                  kShowTelemetryStatus ? "on" : "off");
     }
 
+    /* Calibrate the digit advances every frame, even when no packet arrived: the
+     * probe must not wait for telemetry to finish. */
+    if (g_pui_image && mono_class_from_name_) {
+        MonoClass* probe_class = mono_class_from_name_(
+            g_pui_image, "Sce.PlayStation.PUI.UI2", "Label");
+        run_digit_probe(probe_class);
+    }
+
     const std::uint64_t count = g_telemetry_rx_count.load();
     const bool have_data = count != 0;
     const bool stale = !have_data ||
@@ -1156,6 +1789,10 @@ void prefbar_draw_text() {
         pkt.margin_x = 24.0f;
         pkt.margin_y = 24.0f;
         pkt.r = 0.95f; pkt.g = 0.95f; pkt.b = 0.95f; pkt.a = 1.0f;
+        /* No background before real data: the user's setting has not arrived
+         * yet, and a panel created now could outlive a "background off". */
+        pkt.background_enabled = 0;
+        pkt.background_opacity = 70;
     }
 
     /* with no fresh data show one status line instead of stale numbers */
@@ -1181,7 +1818,15 @@ void prefbar_draw_text() {
         return;
     }
 
-    const bool horizontal = (pkt.flags & PREFBAR_WIRE_FLAG_HORIZONTAL) != 0;
+    /* Table layouts (grid, PC card) are vertical cards; only text layouts can
+     * be laid out as a horizontal bar. */
+    const unsigned layout = pkt.layout;
+    const bool table_layout = layout != PREFBAR_LAYOUT_TEXT;
+    const bool pc_layout = layout == PREFBAR_LAYOUT_PC;
+    const unsigned spacing = pkt.spacing;
+    const bool horizontal = !table_layout && (pkt.flags & PREFBAR_WIRE_FLAG_HORIZONTAL) != 0;
+    const bool background_enabled = pkt.background_enabled != 0;
+    const int background_opacity = static_cast<int>(pkt.background_opacity);
     const int corner = pkt.corner;
     const int rows = pkt.rows;
     const int requested_font = pkt.font_size;
@@ -1215,8 +1860,14 @@ void prefbar_draw_text() {
     const float my = pkt.margin_y < screen_height - 10.0f
         ? pkt.margin_y : screen_height - 10.0f;
 
-    /* Bottom anchoring reserves one line in horizontal mode. */
-    const int layout_rows = (corner == PREFBAR_CORNER_BL)
+    /* Bottom anchoring reserves a row at the lower edge in either layout. */
+    const bool bottom_corner =
+        corner == PREFBAR_CORNER_BL || corner == PREFBAR_CORNER_BR;
+    /* Horizontal bars use their separate alignment setting. Right-side
+     * corner anchors apply to vertical, per-row layouts. */
+    const bool right_vertical_anchor = !horizontal &&
+        (corner == PREFBAR_CORNER_TR || corner == PREFBAR_CORNER_BR);
+    const int layout_rows = bottom_corner
         ? (horizontal ? 1 : rows)
         : 0;
     unsigned why = 0;
@@ -1227,17 +1878,27 @@ void prefbar_draw_text() {
     if (g_telemetry_layout.mx != mx || g_telemetry_layout.my != my) why |= 16u;
     if (g_telemetry_layout.r != pkt.r || g_telemetry_layout.g != pkt.g ||
         g_telemetry_layout.b != pkt.b) why |= 64u;
-    const bool want_shadow = (pkt.flags & PREFBAR_WIRE_FLAG_TEXT_SHADOW) != 0;
+    if (g_telemetry_layout.a != pkt.a) why |= 1024u;
+    /* Background on/off and opacity are applied to the persistent panel in
+     * place; they must not rebuild (and flicker) the text labels. */
+    /* The PC card locks its look: shadow is always on, and colours come from its
+     * own palette rather than the text colour setting. */
+    const bool want_shadow = pc_layout || (pkt.flags & PREFBAR_WIRE_FLAG_TEXT_SHADOW) != 0;
+    if (g_telemetry_layout.layout != static_cast<int>(layout)) why |= 2048u;
     if (g_telemetry_layout.shadow != want_shadow) why |= 128u;
     if (g_telemetry_layout.horizontal != horizontal) why |= 256u;
     if (g_telemetry_layout.screen_width != screen_width ||
         g_telemetry_layout.screen_height != screen_height) why |= 512u;
-    MonoObject* labels[PREFBAR_ROWS]{};
-    MonoObject* shadows[PREFBAR_ROWS]{};
+
+    MonoObject* labels[PREFBAR_CELLS]{};
+    MonoObject* shadows[PREFBAR_CELLS]{};
     if (!why) {
-        for (int i = 0; i < PREFBAR_ROWS; ++i) {
+        /* A failed panel factory must not force a full label rebuild every frame.
+         * Layout/config changes still retry panel creation through the normal path. */
+        for (int i = 0; i < PREFBAR_CELLS; ++i) {
             labels[i] = managed_target(g_telemetry_row_handle[i]);
-            if (want_shadow) shadows[i] = managed_target(g_telemetry_shadow_handle[i]);
+            if (want_shadow)
+                shadows[i] = managed_target(g_telemetry_shadow_handle[i]);
             if (!labels[i] || (want_shadow && !shadows[i])) {
                 why |= 32u;
                 break;
@@ -1245,8 +1906,23 @@ void prefbar_draw_text() {
         }
     }
     const bool rebuild = why != 0;
+    const float line_h = ::prefbar::line_pitch(font_px, spacing);
+    const float y0 = bottom_corner
+        ? screen_height - my - line_h * static_cast<float>(layout_rows)
+        : my;
 
     if (rebuild) {
+        g_slot_table.clear();
+        g_model_scale = 1.0f;
+        g_text_panel_max_width = 0.0f;
+        g_telemetry_prev_cells = 0;
+        for (int i = 0; i < PREFBAR_CELLS; ++i) {
+            g_telemetry_cell_x[i] = std::nanf("");
+            g_telemetry_cell_y[i] = std::nanf("");
+            g_telemetry_cell_style[i] = 0xFF;
+            g_prev_cell_text[i][0] = '\0';
+            g_prev_cell_valid[i] = false;
+        }
         prefbar_blank_rows();
         for (auto& h : g_telemetry_row_handle)
             remove_and_release_handle(root, h);
@@ -1257,19 +1933,44 @@ void prefbar_draw_text() {
             log_line("prefbar: UIFont create failed");
             return;
         }
-        const float line_h = static_cast<float>(font_px) * 1.3f;
-        const float y0 = (corner == PREFBAR_CORNER_BL)
-            ? screen_height - my - line_h * static_cast<float>(layout_rows)
-            : my;
+        /* One panel lives for the whole scene and is only shown or hidden. It is
+         * created once, before the labels, so it stays underneath them. */
+        if (background_enabled && !managed_target(g_telemetry_background_handle)) {
+            MonoObject* panel = create_telemetry_background_panel(
+                static_cast<float>(background_opacity) / 100.0f);
+            if (!panel) {
+                g_telemetry_background_retry_after_ms = prefbar_now_ms() + 1000U;
+            } else if (!append_child(root, panel)) {
+                g_telemetry_background_retry_after_ms = prefbar_now_ms() + 1000U;
+                log_line("prefbar: background Panel AppendChild failed; text overlay remains available");
+            } else if (!replace_managed_handle(g_telemetry_background_handle, panel)) {
+                (void)remove_child(root, panel);
+                g_telemetry_background_retry_after_ms = prefbar_now_ms() + 1000U;
+                log_line("prefbar: background Panel managed-handle registration failed");
+            } else {
+                g_background_state = BackgroundState{};
+                g_telemetry_background_retry_after_ms = 0;
+                static unsigned int attached_logs = 0;
+                if (attached_logs++ < 3)
+                    log_line("prefbar: background Panel attached opacity=%d%%",
+                             background_opacity);
+            }
+        }
+
+        /* The probe lives as long as this font size does, so a layout rebuild
+         * does not throw the calibration away. It sits above the backdrop panel
+         * and below the reading labels, and is drawn with alpha 0. */
+        (void)ensure_digit_probe(root, font, font_px, mx, y0);
+
         int created = 0;
-        for (int i = 0; i < PREFBAR_ROWS; ++i) {
+        for (int i = 0; i < PREFBAR_CELLS; ++i) {
             char id[32];
             std::snprintf(id, sizeof(id), "id_prefbar_row%d", i);
             if (want_shadow) {
                 char shadow_id[40];
                 std::snprintf(shadow_id, sizeof(shadow_id), "id_prefbar_shadow%d", i);
                 MonoObject* shadow = create_label(
-                    shadow_id, mx + 1.5f, y0 + (horizontal ? 0.0f : line_h * static_cast<float>(i)) + 1.5f,
+                    shadow_id, mx + 1.5f, y0 + 1.5f,
                     "", font, 0, 0.0f, 0.0f, 0.0f, 0.82f);
                 if (shadow && append_child(root, shadow) &&
                     replace_managed_handle(g_telemetry_shadow_handle[i], shadow)) {
@@ -1278,8 +1979,11 @@ void prefbar_draw_text() {
                     shadows[i] = nullptr;
                 }
             }
+
+            /* Cells are placed on every update, so their start position is
+             * irrelevant; they are blank until text is assigned. */
             MonoObject* label = create_label(
-                id, mx, y0 + (horizontal ? 0.0f : line_h * static_cast<float>(i)), "", font, 0,
+                id, mx, y0, "", font, 0,
                 pkt.r, pkt.g, pkt.b, pkt.a);
             if (label && append_child(root, label) &&
                 replace_managed_handle(g_telemetry_row_handle[i], label) &&
@@ -1292,104 +1996,342 @@ void prefbar_draw_text() {
         }
         ++g_row_rebuild_count;
         log_line("prefbar: rows built #%d why=0x%x created=%d/%d font=%d corner=%d rows=%d",
-                 g_row_rebuild_count, why, created, PREFBAR_ROWS, font_px, corner, rows);
+                 g_row_rebuild_count, why, created, PREFBAR_CELLS, font_px, corner, rows);
         g_telemetry_layout = TelemetryLayout{
             font_px, requested_font, corner, layout_rows, mx, my,
-            screen_width, screen_height, pkt.r, pkt.g, pkt.b,
-            want_shadow, horizontal, created == PREFBAR_ROWS};
+            screen_width, screen_height, pkt.r, pkt.g, pkt.b, pkt.a,
+            background_opacity, background_enabled,
+            want_shadow, horizontal, static_cast<int>(layout),
+            created == PREFBAR_CELLS};
     }
 
-    int applied = 0;
     MonoClass* label_class = mono_class_from_name_(
         g_pui_image, "Sce.PlayStation.PUI.UI2", "Label");
-    const char* row_text[PREFBAR_ROWS]{};
-    float row_width[PREFBAR_ROWS]{};
-    int horizontal_items = 0;
-    float horizontal_text_width = 0.0f;
-    static bool width_warning_logged = false;
 
-    /* FitWidthToText updates Label.Width when Text changes. Measure through
-     * PUI instead of assuming every glyph is 0.62 em wide. */
+    /* Decide what every wire row says. */
+    const char* row_text[PREFBAR_ROWS]{};
+    int populated_rows = 0;
     for (int i = 0; i < PREFBAR_ROWS; ++i) {
-        if (!labels[i])
-            continue;
         const char* text = "";
         if (overlay_visible && banner)
             text = (i == 0) ? banner : "";
         else if (overlay_visible && !stale && i < rows)
             text = pkt.text[i];
         row_text[i] = text;
-
-        if (want_shadow && shadows[i])
-            (void)set_label_text(shadows[i], text);
-        if (set_label_text(labels[i], text))
-            ++applied;
-
-        if (horizontal && text[0]) {
-            float measured = 0.0f;
-            if (!read_float_property(label_class, labels[i], "Width", &measured) ||
-                measured <= 0.0f) {
-                measured = estimated_label_width(text, g_telemetry_layout.font);
-                if (!width_warning_logged) {
-                    log_line("prefbar: PUI Label.Width unavailable; using guarded width estimate");
-                    width_warning_logged = true;
-                }
-            }
-            row_width[i] = measured;
-            horizontal_text_width += measured;
-            ++horizontal_items;
-        }
+        if (text[0])
+            ++populated_rows;
     }
+
+    /* Split each populated row into independently placed readings: at " | " for
+     * text layouts, at the cell separator for table layouts. */
+    char cell_text[PREFBAR_CELLS][PREFBAR_ROW_LEN]{};
+    std::uint8_t cell_style[PREFBAR_CELLS]{};
+    int cell_count = 0;
+    int group_count = 0;
+    int group_first[PREFBAR_ROWS]{};
+    int group_cells[PREFBAR_ROWS]{};
+    int group_row[PREFBAR_ROWS]{};
+    const auto add_cell = [&](const char* text, std::size_t length, std::uint8_t style) {
+        if (cell_count >= PREFBAR_CELLS)
+            return false;
+        if (length > static_cast<std::size_t>(PREFBAR_ROW_LEN - 1))
+            length = static_cast<std::size_t>(PREFBAR_ROW_LEN - 1);
+        std::memcpy(cell_text[cell_count], text, length);
+        cell_text[cell_count][length] = '\0';
+        cell_style[cell_count] = style;
+        ++cell_count;
+        return true;
+    };
+    int rows_after = populated_rows;
+    for (int i = 0; i < PREFBAR_ROWS && cell_count < PREFBAR_CELLS; ++i) {
+        if (!row_text[i][0])
+            continue;
+        --rows_after;
+        group_first[group_count] = cell_count;
+        group_row[group_count] = i;
+        if (table_layout) {
+            const char* p = row_text[i];
+            std::size_t taken = 0;
+            while (*p && taken < ::prefbar::kMaxTableColumns) {
+                const char* end = std::strchr(p, PREFBAR_CELL_SEP);
+                const std::size_t span = end ? static_cast<std::size_t>(end - p) : std::strlen(p);
+                const char* body = p;
+                std::size_t body_len = span;
+                std::uint8_t style = PREFBAR_ST_VALUE;   /* unstyled cells are plain values */
+                if (span > 0 && prefbar_is_style_byte(static_cast<unsigned char>(p[0]))) {
+                    style = static_cast<std::uint8_t>(p[0]);
+                    ++body;
+                    --body_len;
+                }
+                if (!add_cell(body, body_len, style))
+                    break;
+                ++taken;
+                if (!end)
+                    break;
+                p = end + 1;
+            }
+        } else {
+            /* Leave one cell for every row still to come so none is dropped. */
+            int budget = PREFBAR_CELLS - cell_count - rows_after;
+            if (budget < 1)
+                budget = 1;
+            const ::prefbar::RowSegments segments = ::prefbar::split_row_segments(
+                row_text[i], static_cast<std::size_t>(budget));
+            for (std::size_t k = 0; k < segments.count; ++k)
+                if (!add_cell(row_text[i] + segments.begin[k], segments.length[k], 0))
+                    break;
+        }
+        group_cells[group_count] = cell_count - group_first[group_count];
+        if (group_cells[group_count] > 0)
+            ++group_count;
+    }
+
+    /* Table cells carry their own colour and size. Apply them only when a cell's
+     * style actually changed, so a steady reading costs no PUI calls. */
+    const auto apply_cell_style = [&](int c) {
+        if (!table_layout || !label_class || !labels[c])
+            return;
+        const std::uint8_t style = cell_style[c];
+        if (g_telemetry_cell_style[c] == style)
+            return;
+        const bool was_big = prefbar_style_is_big(g_telemetry_cell_style[c]);
+        const bool big = prefbar_style_is_big(style);
+        const Rgb rgb = table_style_color(style, pc_layout, pkt.r, pkt.g, pkt.b);
+        MonoObject* color = create_color(rgb.r, rgb.g, rgb.b, pkt.a);
+        if (color)
+            (void)set_property_object(label_class, labels[c], "TextColor", color);
+        if (big != was_big) {
+            MonoObject* cell_font = create_font(
+                ::prefbar::table_cell_font_px(requested_font, big));
+            if (cell_font) {
+                (void)set_label_font(label_class, labels[c], cell_font);
+                if (want_shadow && shadows[c])
+                    (void)set_label_font(label_class, shadows[c], cell_font);
+            }
+        }
+        g_telemetry_cell_style[c] = style;
+    };
+    const auto cell_font_px = [&](int c, int base) {
+        return ::prefbar::table_cell_font_px(
+            base, table_layout && prefbar_style_is_big(cell_style[c]));
+    };
+
+    /* Assign text. Cells that were in use last time but are not now are blanked. */
+    int applied = 0;
+    const int cells_to_write = cell_count > g_telemetry_prev_cells
+        ? cell_count : g_telemetry_prev_cells;
+    for (int c = 0; c < cells_to_write && c < PREFBAR_CELLS; ++c) {
+        if (!labels[c])
+            continue;
+        const char* text = c < cell_count ? cell_text[c] : "";
+        if (c < cell_count)
+            apply_cell_style(c);
+        if (want_shadow && shadows[c])
+            (void)set_label_text(shadows[c], text);
+        if (set_label_text(labels[c], text))
+            ++applied;
+    }
+    g_telemetry_prev_cells = cell_count;
+
+    float slot[PREFBAR_CELLS]{};
+    float current_width[PREFBAR_CELLS]{};   /* width of the text right now */
+    float live[PREFBAR_CELLS]{};   /* flowed text width of a compact/classic cell */
+    static bool width_warning_logged = false;
+
+    /* Two layout models share these cells:
+     * - Compact/Classic rows flow like plain text: every cell is placed at its
+     *   real measured width plus one space, which keeps the Control Center
+     *   preview's tight spacing.
+     * - Grid/PC use the reserved slot below: the reading's worst case, padded to
+     *   the digit count its unit can reach with every digit at the widest width
+     *   the console's font really draws. Slots are frozen once per template, so
+     *   columns and gaps never move. Compact/Classic keep the slot only for
+     *   horizontal wrap and font-fit decisions, where a change would visibly jump.
+     *
+     * Label.Width may still describe the previous text for a moment after the text
+     * changes. A measurement is therefore paired with the text it belongs to: the
+     * current text when Width is synchronous, the previous text when it lags. The
+     * rough glyph model stands in until the digit probe has finished. */
+    const bool measured_digits = g_digit_advances.ready;
+    const auto measure_cells = [&](int estimate_font, bool allow_freeze) {
+        for (int c = 0; c < cell_count; ++c) {
+            if (!labels[c])
+                continue;
+            const int px = cell_font_px(c, estimate_font);
+            const bool big = table_layout && prefbar_style_is_big(cell_style[c]);
+            /* Compact/Classic reserve two digits for rates and percentages; the
+             * table layouts three. The large PC FPS number reserves two, so it
+             * stays at the card's left edge with its label beside it. */
+            const int plain_cap = big ? 2 : (table_layout ? 3 : 2);
+            const int percent_cap = table_layout ? 3 : 2;
+            const ::prefbar::ReadingShape shape = ::prefbar::analyze_reading(
+                cell_text[c], plain_cap, percent_cap, g_digit_advances.em);
+            const std::uint32_t slot_key =
+                shape.template_hash * 31u + static_cast<std::uint32_t>(px);
+
+            float measured = 0.0f;
+            const bool have = read_float_property(label_class, labels[c], "Width", &measured) &&
+                std::isfinite(measured) && measured > 0.0f;
+            current_width[c] = have ? measured : 0.0f;
+            if (!have && !width_warning_logged) {
+                log_line("prefbar: PUI Label.Width unavailable; using the glyph model");
+                width_warning_logged = true;
+            }
+
+            /* Flowed width of a compact/classic cell (tables position by slots). */
+            float live_width = 0.0f;
+            if (!table_layout && cell_text[c][0]) {
+                if (allow_freeze && g_probe_mode_known && have) {
+                    if (!g_width_lags) {
+                        live_width = measured;
+                    } else {
+                        live_width = ::prefbar::retarget_measured_width(
+                            measured,
+                            g_prev_cell_valid[c] ? g_prev_cell_text[c] : nullptr,
+                            cell_text[c], static_cast<float>(px), g_digit_advances,
+                            plain_cap, percent_cap);
+                    }
+                } else {
+                    /* Width is one frame behind while the font is being fitted, or
+                     * the probe has not finished yet: use the digit-exact estimate. */
+                    live_width = ::prefbar::estimate_text_width(
+                        cell_text[c], static_cast<float>(px), g_digit_advances);
+                }
+                if (!(live_width > 0.0f))
+                    live_width = ::prefbar::model_width(
+                        cell_text[c], static_cast<float>(px)) * g_model_scale;
+            }
+            live[c] = live_width;
+
+            /* Which text does this Width describe? */
+            const char* sample = nullptr;
+            if (have && allow_freeze && measured_digits) {
+                if (!g_width_lags)
+                    sample = cell_text[c];
+                else if (g_prev_cell_valid[c])
+                    sample = g_prev_cell_text[c];
+            }
+
+            float reserved = g_slot_table.get(slot_key);
+            std::uint32_t sample_key = 0;
+            bool have_sample_key = false;
+            if (sample && sample[0]) {
+                const ::prefbar::ReadingShape sample_shape = ::prefbar::analyze_reading(
+                    sample, plain_cap, percent_cap, g_digit_advances.em);
+                sample_key = sample_shape.template_hash * 31u + static_cast<std::uint32_t>(px);
+                have_sample_key = true;
+                float frozen = g_slot_table.get(sample_key);
+                if (frozen <= 0.0f) {
+                    /* Freeze the worst case of the template the measurement really
+                     * describes, so no later value of it can change the slot. */
+                    frozen = ::prefbar::worst_case_width(
+                        measured, sample, static_cast<float>(px), g_digit_advances,
+                        plain_cap, percent_cap);
+                    g_slot_table.set(sample_key, frozen);
+                    const float model = ::prefbar::model_width(
+                        sample_shape.padded, static_cast<float>(px));
+                    if (model > 0.0f) {
+                        float ratio = frozen / model;
+                        ratio = ratio < 0.6f ? 0.6f : (ratio > 1.6f ? 1.6f : ratio);
+                        g_model_scale = 0.8f * g_model_scale + 0.2f * ratio;
+                    }
+                }
+                if (sample_key == slot_key && reserved <= 0.0f)
+                    reserved = frozen;
+            }
+            if (reserved <= 0.0f)
+                reserved = ::prefbar::model_width(shape.padded, static_cast<float>(px)) * g_model_scale;
+
+            /* A reading past its limit still gets the room it needs, but only when
+             * the measured text is the one on screen now; otherwise a stale width
+             * from another template must not resize this slot. */
+            float slot_width = reserved;
+            if (have && have_sample_key && sample_key == slot_key &&
+                measured > slot_width + 1.5f)
+                slot_width = measured;
+            slot[c] = slot_width;
+
+            /* First ~40 cells answer the open questions in HANDOFF.md section 7. */
+            static int slot_logs = 0;
+            if (slot_logs < 40) {
+                ++slot_logs;
+                log_line(
+                    "prefbar: slot cell=%d text=\"%s\" measured=%.1f live=%.1f px=%d mode=%s reserved=%.1f",
+                    c, cell_text[c], static_cast<double>(measured),
+                    static_cast<double>(live_width), px,
+                    !measured_digits ? "model" : (g_width_lags ? "lag" : "sync"),
+                    static_cast<double>(slot_width));
+            }
+        }
+    };
+    measure_cells(g_telemetry_layout.font, true);
 
     int effective_font = g_telemetry_layout.font > 0
         ? g_telemetry_layout.font : requested_font;
-    if (horizontal && horizontal_items > 0) {
-        const float current_gap_total =
-            static_cast<float>(horizontal_items - 1) *
-            static_cast<float>(effective_font) * horizontal_gap_scale;
-        const float current_total = horizontal_text_width + current_gap_total;
-        const float requested_total = current_total *
-            static_cast<float>(requested_font) / static_cast<float>(effective_font);
+
+    /* Width of one group: its cells plus the small gap between readings. The
+     * reserved (worst-case) version drives wrap and font-fit decisions. */
+    const auto group_width = [&](int g, int font) {
+        float width = 0.0f;
+        for (int k = 0; k < group_cells[g]; ++k)
+            width += slot[group_first[g] + k];
+        if (group_cells[g] > 1)
+            width += static_cast<float>(group_cells[g] - 1) *
+                ::prefbar::intra_row_gap(font);
+        return width;
+    };
+    /* The same group when it flows: the real text width of every cell. */
+    const auto group_live_width = [&](int g, int font) {
+        float width = 0.0f;
+        for (int k = 0; k < group_cells[g]; ++k)
+            width += live[group_first[g] + k];
+        if (group_cells[g] > 1)
+            width += static_cast<float>(group_cells[g] - 1) *
+                ::prefbar::intra_row_gap(font);
+        return width;
+    };
+
+    if (horizontal && group_count > 0) {
         const float available_width = screen_width > 2.0f * mx
             ? screen_width - 2.0f * mx : 0.0f;
-        int fitted_font = requested_font;
-        if (requested_total > available_width && requested_total > 0.0f) {
-            fitted_font = static_cast<int>(
-                static_cast<float>(requested_font) * available_width / requested_total);
-            if (fitted_font < 10)
-                fitted_font = 10;
-        }
+        /* The bar wraps onto a second line before the text is shrunk; the font
+         * only gets smaller when even two lines cannot hold every group. */
+        float group_widths[PREFBAR_ROWS]{};
+        for (int g = 0; g < group_count; ++g)
+            group_widths[g] = group_width(g, effective_font);
+        const float scale = ::prefbar::fit_wrap_scale(
+            group_widths, static_cast<std::size_t>(group_count),
+            static_cast<float>(effective_font) * horizontal_gap_scale, available_width,
+            static_cast<float>(requested_font) / static_cast<float>(effective_font),
+            10.0f / static_cast<float>(effective_font), ::prefbar::kMaxHorizontalLines);
+        int fitted_font = static_cast<int>(static_cast<float>(effective_font) * scale);
+        if (fitted_font > requested_font)
+            fitted_font = requested_font;
+        if (fitted_font < 10)
+            fitted_font = 10;
 
         if (fitted_font != effective_font) {
             MonoObject* fit_font = create_font(fitted_font);
             if (fit_font && label_class) {
                 bool font_applied = true;
-                for (int i = 0; i < PREFBAR_ROWS; ++i) {
-                    if (labels[i] &&
-                        !set_label_font(label_class, labels[i], fit_font))
+                for (int c = 0; c < PREFBAR_CELLS; ++c) {
+                    if (labels[c] &&
+                        !set_label_font(label_class, labels[c], fit_font))
                         font_applied = false;
-                    if (want_shadow && shadows[i] &&
-                        !set_label_font(label_class, shadows[i], fit_font))
+                    if (want_shadow && shadows[c] &&
+                        !set_label_font(label_class, shadows[c], fit_font))
                         font_applied = false;
                 }
                 if (font_applied) {
                     effective_font = fitted_font;
                     g_telemetry_layout.font = effective_font;
-                    horizontal_text_width = 0.0f;
-                    for (int i = 0; i < PREFBAR_ROWS; ++i) {
-                        if (!labels[i] || !row_text[i] || !row_text[i][0])
-                            continue;
-                        (void)set_label_text(labels[i], row_text[i]);
-                        float measured = 0.0f;
-                        if (!read_float_property(
-                                label_class, labels[i], "Width", &measured) ||
-                            measured <= 0.0f) {
-                            measured = estimated_label_width(
-                                row_text[i], effective_font);
-                        }
-                        row_width[i] = measured;
-                        horizontal_text_width += measured;
+                    for (int c = 0; c < cell_count; ++c) {
+                        if (labels[c])
+                            (void)set_label_text(labels[c], cell_text[c]);
                     }
+                    /* Pairing is ambiguous after re-setting the text; do not
+                     * freeze from this second measurement. */
+                    measure_cells(effective_font, false);
                 } else {
                     log_line("prefbar: could not apply fitted font to every horizontal label");
                 }
@@ -1399,43 +2341,329 @@ void prefbar_draw_text() {
         }
     }
 
-    if (horizontal) {
+    /* Resolve every cell's position: tables from their slots, compact/classic from
+     * the flowed text width. text_extent_width is the widest flowed row or line. */
+    float cell_x[PREFBAR_CELLS]{};
+    float cell_y[PREFBAR_CELLS]{};
+    bool cell_positioned[PREFBAR_CELLS]{};
+    float text_extent_width = 0.0f;
+    const float intra_gap = ::prefbar::intra_row_gap(effective_font);
+    /* Outer extent of a table layout, kept for the background panel. */
+    bool table_bounds = false;
+    float table_left = 0.0f;
+    float table_top = 0.0f;
+    float table_right = 0.0f;
+    float table_bottom = 0.0f;
+    const float card_pad_x = pc_layout ? 14.0f : 10.0f;
+    const float card_pad_y = pc_layout ? 10.0f : 7.0f;
+    if (table_layout) {
+        if (group_count > 0) {
+            /* Grid: shared columns, values right-aligned, so columns line up like
+             * the Control Center preview. PC: only the label column is shared; the
+             * rest of each row is packed with one small gap and every cell hugs its
+             * left edge, so a wide reading in one row cannot stretch the others. */
+            ::prefbar::TableCellIn table_in[PREFBAR_CELLS]{};
+            ::prefbar::TableCellOut table_out[PREFBAR_CELLS]{};
+            std::size_t first_of[PREFBAR_ROWS]{};
+            std::size_t count_of[PREFBAR_ROWS]{};
+            for (int g = 0; g < group_count; ++g) {
+                first_of[g] = static_cast<std::size_t>(group_first[g]);
+                count_of[g] = static_cast<std::size_t>(group_cells[g]);
+            }
+            for (int c = 0; c < cell_count; ++c) {
+                const int cell_px = cell_font_px(c, requested_font);
+                table_in[c].slot = slot[c];
+                float current = current_width[c];
+                /* The grid is a real column grid like the Control Center preview:
+                 * columns are shared between rows and values hug the right edge,
+                 * so digits line up. The PC card keeps its packed, left-hugging
+                 * look. */
+                if (!pc_layout) {
+                    table_in[c].right = !prefbar_style_is_label(cell_style[c]);
+                    if (!(current > 0.0f)) {
+                        current = ::prefbar::estimate_text_width(
+                            cell_text[c], static_cast<float>(cell_px),
+                            g_digit_advances);
+                    } else if (g_width_lags) {
+                        current = ::prefbar::retarget_measured_width(
+                            current,
+                            g_prev_cell_valid[c] ? g_prev_cell_text[c] : nullptr,
+                            cell_text[c], static_cast<float>(cell_px),
+                            g_digit_advances);
+                    }
+                } else {
+                    table_in[c].right = false;   /* every cell hugs the left of its column */
+                }
+                table_in[c].current = current;
+                /* The PC card keeps its own rhythm; the grid follows the spacing setting. */
+                table_in[c].height = ::prefbar::line_pitch(
+                    cell_px, pc_layout ? ::prefbar::kSpacingNormal : spacing);
+                table_in[c].own_column = prefbar_style_is_big(cell_style[c]);
+            }
+            /* Column gaps: 0.70 em on the grid (a little tighter than the
+             * preview's 0.85 em), 1.05 em on the PC card. */
+            const float column_gap = static_cast<float>(requested_font) * (pc_layout ? 1.05f : 0.70f);
+            const float row_gap = pc_layout ? static_cast<float>(requested_font) * 0.16f : 0.0f;
+            const ::prefbar::TableExtent extent = ::prefbar::layout_table(
+                table_in, first_of, count_of, static_cast<std::size_t>(group_count),
+                column_gap, row_gap, table_out, /*pack_after_first=*/pc_layout);
+
+            const float origin_x = right_vertical_anchor
+                ? screen_width - mx - card_pad_x - extent.width
+                : mx + card_pad_x;
+            const float origin_y = bottom_corner
+                ? screen_height - my - card_pad_y - extent.height
+                : my + card_pad_y;
+            for (int c = 0; c < cell_count; ++c) {
+                cell_x[c] = origin_x + table_out[c].x;
+                cell_y[c] = origin_y + table_out[c].y;
+            }
+            table_left = origin_x;
+            table_top = origin_y;
+            table_right = origin_x + extent.width;
+            table_bottom = origin_y + extent.height;
+            table_bounds = true;
+        }
+    } else if (horizontal) {
         const float horizontal_gap =
             static_cast<float>(effective_font) * horizontal_gap_scale;
-        const float horizontal_total_width = horizontal_text_width +
-            static_cast<float>(horizontal_items > 0 ? horizontal_items - 1 : 0) *
-                horizontal_gap;
-        float horizontal_x = mx;
-        if (horizontal_alignment_mode == PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_RIGHT) {
-            horizontal_x = screen_width - mx - horizontal_total_width;
-        } else if (horizontal_alignment_mode != PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_LEFT) {
-            horizontal_x = (screen_width - horizontal_total_width) * 0.5f;
-        }
-        if (horizontal_x < mx)
-            horizontal_x = mx;
+        const float available_width = screen_width > 2.0f * mx
+            ? screen_width - 2.0f * mx : 0.0f;
+        float group_widths[PREFBAR_ROWS]{};
+        for (int g = 0; g < group_count; ++g)
+            group_widths[g] = group_width(g, effective_font);
+        std::size_t line_of[PREFBAR_ROWS]{};
+        float line_width[::prefbar::kMaxWrapLines]{};
+        std::size_t lines = ::prefbar::wrap_items(
+            group_widths, static_cast<std::size_t>(group_count), horizontal_gap,
+            available_width, line_of, line_width);
+        if (lines > ::prefbar::kMaxWrapLines)
+            lines = ::prefbar::kMaxWrapLines;
+        if (lines < 1)
+            lines = 1;
+        /* Bottom corners reserve however many lines the bar really uses. */
+        const float bar_y0 = bottom_corner
+            ? screen_height - my - line_h * static_cast<float>(lines)
+            : my;
 
-        for (int i = 0; i < PREFBAR_ROWS; ++i) {
-            if (!labels[i])
-                continue;
-            if (label_class) {
-                (void)set_property_direct(label_class, labels[i], "X", horizontal_x);
-                if (want_shadow && shadows[i])
-                    (void)set_property_direct(
-                        label_class, shadows[i], "X", horizontal_x + 1.5f);
+        /* Live line widths: the wrap/fit decisions above used the reserved
+         * widths (so groups never jump lines), but the drawn text is placed by
+         * its real width and aligned as one flowed line. */
+        float live_line_width[::prefbar::kMaxWrapLines]{};
+        bool live_line_used[::prefbar::kMaxWrapLines]{};
+        for (int g = 0; g < group_count; ++g) {
+            std::size_t line = line_of[g];
+            if (line >= ::prefbar::kMaxWrapLines)
+                line = ::prefbar::kMaxWrapLines - 1;
+            if (live_line_used[line])
+                live_line_width[line] += horizontal_gap;
+            live_line_width[line] += group_live_width(g, effective_font);
+            live_line_used[line] = true;
+        }
+        for (std::size_t l = 0; l < lines; ++l)
+            if (live_line_width[l] > text_extent_width)
+                text_extent_width = live_line_width[l];
+
+        float cursor = 0.0f;
+        std::size_t current_line = static_cast<std::size_t>(-1);
+        for (int g = 0; g < group_count; ++g) {
+            std::size_t line = line_of[g];
+            if (line >= ::prefbar::kMaxWrapLines)
+                line = ::prefbar::kMaxWrapLines - 1;
+            if (line != current_line) {
+                current_line = line;
+                float horizontal_x = mx;
+                if (horizontal_alignment_mode == PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_RIGHT) {
+                    horizontal_x = screen_width - mx - live_line_width[line];
+                } else if (horizontal_alignment_mode != PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_LEFT) {
+                    horizontal_x = (screen_width - live_line_width[line]) * 0.5f;
+                }
+                if (horizontal_x < mx)
+                    horizontal_x = mx;
+                cursor = horizontal_x;
             }
-            if (row_text[i] && row_text[i][0])
-                horizontal_x += row_width[i] + horizontal_gap;
+            for (int k = 0; k < group_cells[g]; ++k) {
+                const int c = group_first[g] + k;
+                cell_x[c] = cursor;
+                cell_y[c] = bar_y0 + line_h * static_cast<float>(line);
+                cursor += live[c];
+                if (k + 1 < group_cells[g])
+                    cursor += intra_gap;
+            }
+            cursor += horizontal_gap;
+        }
+    } else {
+        for (int g = 0; g < group_count; ++g) {
+            const float row_live = group_live_width(g, effective_font);
+            if (row_live > text_extent_width)
+                text_extent_width = row_live;
+            /* Right-anchored rows end at the margin with their real text width. */
+            float cursor = right_vertical_anchor
+                ? ::prefbar::right_aligned_slot_x(screen_width, mx, row_live)
+                : mx;
+            const float row_y = y0 + line_h * static_cast<float>(group_row[g]);
+            for (int k = 0; k < group_cells[g]; ++k) {
+                const int c = group_first[g] + k;
+                cell_x[c] = cursor;
+                cell_y[c] = row_y;
+                cursor += live[c];
+                if (k + 1 < group_cells[g])
+                    cursor += intra_gap;
+            }
+        }
+    }
+
+    /* Only touch PUI when a cell really has to move. Failed setters are retried
+     * next frame rather than being cached as successful positions. */
+    if (label_class) {
+        for (int c = 0; c < cell_count; ++c) {
+            if (!labels[c])
+                continue;
+            bool x_ok = true;
+            bool y_ok = true;
+            if (g_telemetry_cell_x[c] != cell_x[c]) {
+                x_ok = set_property_direct(label_class, labels[c], "X", cell_x[c]);
+                if (want_shadow && shadows[c])
+                    x_ok = set_property_direct(
+                        label_class, shadows[c], "X", cell_x[c] + 1.5f) && x_ok;
+                if (x_ok)
+                    g_telemetry_cell_x[c] = cell_x[c];
+            }
+            if (g_telemetry_cell_y[c] != cell_y[c]) {
+                y_ok = set_property_direct(label_class, labels[c], "Y", cell_y[c]);
+                if (want_shadow && shadows[c])
+                    y_ok = set_property_direct(
+                        label_class, shadows[c], "Y", cell_y[c] + 1.5f) && y_ok;
+                if (y_ok)
+                    g_telemetry_cell_y[c] = cell_y[c];
+            }
+            cell_positioned[c] =
+                x_ok && y_ok &&
+                g_telemetry_cell_x[c] == cell_x[c] &&
+                g_telemetry_cell_y[c] == cell_y[c];
+        }
+    }
+
+    if (background_enabled &&
+        !managed_target(g_telemetry_background_handle)) {
+        retry_missing_telemetry_background(
+            root, static_cast<float>(background_opacity) / 100.0f);
+    }
+    MonoObject* background = managed_target(g_telemetry_background_handle);
+    if (background) {
+        /* Bounds come from our computed cell geometry, not PUI getters that may
+         * lag behind the text just assigned. */
+        bool have_bounds = false;
+        float left = screen_width;
+        float top = screen_height;
+        float right = 0.0f;
+        float bottom = 0.0f;
+        const float cell_height = ::prefbar::line_pitch(effective_font, spacing);
+        if (table_bounds) {
+            /* A table's width is its columns, not the sum of its cell slots. */
+            left = table_left;
+            top = table_top;
+            right = table_right;
+            bottom = table_bottom;
+            have_bounds = true;
+        } else {
+            for (int c = 0; c < cell_count; ++c) {
+                if (!labels[c] || !cell_positioned[c])
+                    continue;
+                if (cell_y[c] < top) top = cell_y[c];
+                if (cell_y[c] + cell_height > bottom) bottom = cell_y[c] + cell_height;
+                have_bounds = true;
+            }
+            if (have_bounds) {
+                /* Text flows; the backdrop only grows to fit the widest extent
+                 * seen since the last rebuild, so it does not pulse. It stays
+                 * anchored to its corner (or centred with a centred bar). */
+                if (text_extent_width > g_text_panel_max_width)
+                    g_text_panel_max_width = text_extent_width;
+                const float max_width = g_text_panel_max_width;
+                if (horizontal) {
+                    if (horizontal_alignment_mode == PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_RIGHT)
+                        left = screen_width - mx - max_width;
+                    else if (horizontal_alignment_mode != PREFBAR_WIRE_FLAG_HORIZONTAL_ALIGN_LEFT)
+                        left = (screen_width - max_width) * 0.5f;
+                    else
+                        left = mx;
+                } else if (right_vertical_anchor) {
+                    left = screen_width - mx - max_width;
+                } else {
+                    left = mx;
+                }
+                if (left < mx)
+                    left = mx;
+                right = left + max_width;
+            }
+        }
+
+        const bool show_background = background_enabled && have_bounds;
+        float panel_x = 0.0f;
+        float panel_y = 0.0f;
+        float panel_w = 1.0f;
+        float panel_h = 1.0f;
+        if (show_background) {
+            const float kBackgroundPaddingX = card_pad_x;
+            const float kBackgroundPaddingY = card_pad_y;
+            panel_x = left > kBackgroundPaddingX
+                ? left - kBackgroundPaddingX : 0.0f;
+            panel_y = top > kBackgroundPaddingY
+                ? top - kBackgroundPaddingY : 0.0f;
+            const float panel_right = right + kBackgroundPaddingX < screen_width
+                ? right + kBackgroundPaddingX : screen_width;
+            const float panel_bottom = bottom + kBackgroundPaddingY < screen_height
+                ? bottom + kBackgroundPaddingY : screen_height;
+            panel_w = panel_right > panel_x ? panel_right - panel_x : 1.0f;
+            panel_h = panel_bottom > panel_y ? panel_bottom - panel_y : 1.0f;
+        }
+
+        const bool background_ok = update_telemetry_background(
+            background, show_background, panel_x, panel_y, panel_w, panel_h,
+            static_cast<float>(background_opacity) / 100.0f);
+        static bool background_warning_logged = false;
+        if (!background_ok && !background_warning_logged) {
+            log_line("prefbar: background Panel properties unavailable; text overlay remains available");
+            background_warning_logged = true;
+        } else if (background_ok) {
+            background_warning_logged = false;
+        }
+
+        /* PC card: a narrow accent strip along the card's left edge. It is shown
+         * with the card and hidden otherwise, like the backdrop itself. */
+        const bool want_accent = pc_layout && show_background;
+        if (want_accent && !managed_target(g_telemetry_accent_handle))
+            ensure_telemetry_accent(root);
+        MonoObject* accent = managed_target(g_telemetry_accent_handle);
+        if (accent) {
+            constexpr float kAccentWidth = 4.0f;
+            (void)update_telemetry_background(
+                accent, want_accent, panel_x, panel_y, kAccentWidth, panel_h, 1.0f,
+                &g_accent_state, kAccentRed, kAccentGreen, kAccentBlue);
         }
     }
 
     static int logged = 0;
     if (logged++ < 5)
-        log_line("prefbar: text applied rows=%d/%d count=%llu stale=%d banner=%d",
-                 applied, PREFBAR_ROWS, static_cast<unsigned long long>(count),
+        log_line("prefbar: text applied cells=%d/%d count=%llu stale=%d banner=%d",
+                 applied, cell_count, static_cast<unsigned long long>(count),
                  stale ? 1 : 0, banner ? 1 : 0);
+    /* Remember what each cell showed, once per update, after everything that
+     * pairs a lagging Width with the previous text has run. */
+    for (int c = 0; c < PREFBAR_CELLS; ++c) {
+        if (c < cell_count) {
+            std::memcpy(g_prev_cell_text[c], cell_text[c], PREFBAR_ROW_LEN);
+            g_prev_cell_valid[c] = true;
+        } else {
+            g_prev_cell_text[c][0] = '\0';
+            g_prev_cell_valid[c] = false;
+        }
+    }
     g_telemetry_applied_count = count;
     g_telemetry_hidden = stale;
 }
+
 
 struct pad_state_t {
     std::uint32_t buttons{};

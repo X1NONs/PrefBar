@@ -4,6 +4,7 @@
  * Modifications Copyright (C) 2026 khalifa007 (SimpleFPS)
  * Modifications Copyright (C) 2026 erickdavestech
  *
+ * Modifications Copyright (C) 2026 X1NONs
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -45,19 +46,22 @@ enum class ShellUiHookAckPhase : std::uint8_t {
 
 /*
  * Backend for the Application.Update detour (14-byte absolute jump plus
- * relocated prologue). The detour is only enabled on firmware where it has
- * been exercised: FW 7.00-8.20, 9.xx and 11.xx-13.xx via MDBG. Below 7.00 it
- * is reported Unsupported, which makes the
- * renderer fall back to the one-byte main-thread guard (see
- * shellui_main_thread_guard_backend) instead of detouring ShellUI code.
- * Issue #17: on FW 4.03 the detour patched and verified cleanly, then
- * ShellUI died before the hook was ever acknowledged.
+ * relocated prologue). The detour is enabled only on firmware families with
+ * working hardware validation: FW 7.60-8.20, 9.xx and 11.xx-13.xx via MDBG.
+ * Below those ranges, the renderer uses the one-byte main-thread guard when
+ * that backend is supported, instead of detouring ShellUI code.
+ *
+ * Issue #17: on FW 4.03 the detour patched and verified cleanly, then ShellUI
+ * died before the hook was acknowledged.
+ * Issue #29: on SDK 0x07000044 the patch verified, but ShellUI changed PID
+ * before the renderer came online. Keep the 7.00 family on the existing
+ * main-thread-guard fallback until the detour is validated on that firmware.
  */
 inline ShellUiHookBackend shellui_hook_backend(
     std::uint32_t sdk, bool eta_chain) noexcept {
     (void)eta_chain; // All selected 9.xx firmware now uses the MDBG backend.
     const std::uint32_t family = sdk & 0xffff0000U;
-    if ((family >= 0x07000000U && family <= 0x08200000U) ||
+    if ((family >= 0x07600000U && family <= 0x08200000U) ||
         (family >= 0x09000000U && family < 0x0a000000U) ||
         (family >= 0x11000000U && family <= 0x13ff0000U))
         return ShellUiHookBackend::Mdbg;
@@ -285,10 +289,10 @@ inline ShellUiHookBackend shellui_hook_probe_backend(
     return ShellUiHookBackend::Unsupported;
 }
 
-inline bool shellui_hook_probe_needs_mdbg_diagnostic(
-    std::uint32_t sdk, bool read_attempted,
+inline bool shellui_hook_read_needs_mdbg_fallback(
+    ShellUiHookBackend backend, bool read_attempted,
     int read_raw_rc, int read_errno) noexcept {
-    return shellui_hook_probe_backend(sdk) == ShellUiHookBackend::PtraceIo &&
+    return backend == ShellUiHookBackend::PtraceIo &&
         read_attempted &&
         (read_raw_rc == EFAULT ||
          (read_raw_rc == -1 && read_errno == EFAULT));

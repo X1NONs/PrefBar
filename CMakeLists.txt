@@ -1,3 +1,6 @@
+# Copyright (C) 2026 X1NONs
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 cmake_minimum_required(VERSION 3.20)
 project(PrefBar VERSION 0.3.1 LANGUAGES C CXX)
 
@@ -77,8 +80,18 @@ if(PREFBAR_BUILD_PS5)
         VERBATIM
     )
 
-    # Embed the Control Center page only when the web server is enabled.
+    # Embed the Control Center and its PS5 Media shortcut assets.
     if(PREFBAR_ENABLE_WEB)
+        set(PREFBAR_LAUNCHER_TITLE_ID "PREF00001")
+        set(PREFBAR_LAUNCHER_PORT 8998)
+        file(MAKE_DIRECTORY "${PREFBAR_GENERATED_DIR}")
+
+        configure_file(
+            web/backend/launcher/param.json.in
+            "${PREFBAR_GENERATED_DIR}/prefbar_launcher_param.json"
+            @ONLY
+        )
+
         set(PREFBAR_WEB_BLOB_CPP
             "${PREFBAR_GENERATED_DIR}/prefbar_web_blob.cpp")
         add_custom_command(
@@ -91,9 +104,53 @@ if(PREFBAR_BUILD_PS5)
             DEPENDS web/index.html scripts/tools/embed_binary.py
             VERBATIM
         )
+
+        set(PREFBAR_LAUNCHER_PARAM_CPP
+            "${PREFBAR_GENERATED_DIR}/prefbar_launcher_param_blob.cpp")
+        add_custom_command(
+            OUTPUT "${PREFBAR_LAUNCHER_PARAM_CPP}"
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tools/embed_binary.py"
+                "${PREFBAR_GENERATED_DIR}/prefbar_launcher_param.json"
+                "${PREFBAR_LAUNCHER_PARAM_CPP}"
+                prefbar_launcher_param_json
+            DEPENDS
+                "${PREFBAR_GENERATED_DIR}/prefbar_launcher_param.json"
+                scripts/tools/embed_binary.py
+            VERBATIM
+        )
+
+        set(PREFBAR_LAUNCHER_ICON_PNG
+            "${PREFBAR_GENERATED_DIR}/prefbar_launcher_icon0.png")
+        add_custom_command(
+            OUTPUT "${PREFBAR_LAUNCHER_ICON_PNG}"
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tools/prepare_launcher_icon.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/Docs/logo.png"
+                "${PREFBAR_LAUNCHER_ICON_PNG}"
+            DEPENDS Docs/logo.png scripts/tools/prepare_launcher_icon.py
+            VERBATIM
+        )
+
+        set(PREFBAR_LAUNCHER_ICON_CPP
+            "${PREFBAR_GENERATED_DIR}/prefbar_launcher_icon_blob.cpp")
+        add_custom_command(
+            OUTPUT "${PREFBAR_LAUNCHER_ICON_CPP}"
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tools/embed_binary.py"
+                "${PREFBAR_LAUNCHER_ICON_PNG}"
+                "${PREFBAR_LAUNCHER_ICON_CPP}"
+                prefbar_launcher_icon0_png
+            DEPENDS "${PREFBAR_LAUNCHER_ICON_PNG}" scripts/tools/embed_binary.py
+            VERBATIM
+        )
+
         set(PREFBAR_WEB_SOURCES
             web/backend/web_server.cpp
-            "${PREFBAR_WEB_BLOB_CPP}")
+            web/backend/app_launcher.cpp
+            "${PREFBAR_WEB_BLOB_CPP}"
+            "${PREFBAR_LAUNCHER_PARAM_CPP}"
+            "${PREFBAR_LAUNCHER_ICON_CPP}")
     else()
         set(PREFBAR_WEB_SOURCES)
     endif()
@@ -115,6 +172,11 @@ if(PREFBAR_BUILD_PS5)
     )
     if(NOT PREFBAR_ENABLE_WEB)
         target_compile_definitions(prefbar_controller PRIVATE PREFBAR_NO_WEB=1)
+    else()
+        target_compile_definitions(prefbar_controller PRIVATE
+            PREFBAR_LAUNCHER_TITLE_ID=\"${PREFBAR_LAUNCHER_TITLE_ID}\"
+            PREFBAR_LAUNCHER_PORT=${PREFBAR_LAUNCHER_PORT}
+        )
     endif()
     set_target_properties(prefbar_controller PROPERTIES
         OUTPUT_NAME "PrefBar_controller_v0.3.1.elf"
@@ -148,7 +210,7 @@ if(PREFBAR_BUILD_PS5)
         -Wextra
     )
     target_link_options(prefbar_controller PRIVATE -Wl,--gc-sections)
-    target_link_libraries(prefbar_controller PRIVATE
+    set(PREFBAR_CONTROLLER_LIBRARIES
         kernel_sys
         SceLibcInternal
         SceSystemService
@@ -156,6 +218,12 @@ if(PREFBAR_BUILD_PS5)
         SceSysmodule
         SceUserService
         SceNetCtl
+    )
+    if(PREFBAR_ENABLE_WEB)
+        list(APPEND PREFBAR_CONTROLLER_LIBRARIES SceAppInstUtil)
+    endif()
+    target_link_libraries(prefbar_controller PRIVATE
+        ${PREFBAR_CONTROLLER_LIBRARIES}
     )
 
 else()
@@ -208,10 +276,44 @@ else()
         target_include_directories(prefbar_hook_protocol_tests PRIVATE include)
         target_compile_options(prefbar_hook_protocol_tests PRIVATE -Wall -Wextra -UNDEBUG)
         add_test(NAME prefbar_hook_protocol_tests COMMAND prefbar_hook_protocol_tests)
+        add_executable(prefbar_horizontal_layout_tests
+            scripts/tests/test_horizontal_layout.cpp)
+        target_include_directories(prefbar_horizontal_layout_tests PRIVATE include)
+        target_compile_options(prefbar_horizontal_layout_tests PRIVATE
+            -Wall -Wextra -Werror -UNDEBUG)
+        add_test(NAME prefbar_horizontal_layout_tests
+            COMMAND prefbar_horizontal_layout_tests)
+
+        add_executable(prefbar_fan_target_tests
+            scripts/tests/test_fan_target.cpp)
+        target_include_directories(prefbar_fan_target_tests PRIVATE include)
+        target_compile_options(prefbar_fan_target_tests PRIVATE
+            -Wall -Wextra -Werror -UNDEBUG)
+        add_test(NAME prefbar_fan_target_tests
+            COMMAND prefbar_fan_target_tests)
+
         add_executable(prefbar_crash_strike_tests
             scripts/tests/test_crash_strikes.cpp)
         target_include_directories(prefbar_crash_strike_tests PRIVATE include)
         target_compile_options(prefbar_crash_strike_tests PRIVATE -Wall -Wextra -UNDEBUG)
         add_test(NAME prefbar_crash_strike_tests COMMAND prefbar_crash_strike_tests)
+
+        add_executable(prefbar_game_session_tests
+            scripts/tests/test_game_session.cpp)
+        target_include_directories(prefbar_game_session_tests PRIVATE include)
+        target_compile_options(prefbar_game_session_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+        add_test(NAME prefbar_game_session_tests COMMAND prefbar_game_session_tests)
+
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(prefbar_game_process_tests
+                scripts/tests/test_game_process.cpp
+                src/ps5/game_process.cpp)
+            target_include_directories(prefbar_game_process_tests PRIVATE
+                include src/ps5)
+            target_compile_options(prefbar_game_process_tests PRIVATE
+                -Wall -Wextra -Werror -UNDEBUG)
+            add_test(NAME prefbar_game_process_tests
+                COMMAND prefbar_game_process_tests)
+        endif()
     endif()
 endif()

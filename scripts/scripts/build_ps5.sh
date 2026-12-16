@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 X1NONs
+# SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -44,7 +46,6 @@ fi
   -B "${ROOT}/build-ps5" \
   -DCMAKE_BUILD_TYPE=Release \
   -DPREFBAR_BUILD_PS5=ON \
-  -DBUILD_TESTING=OFF \
   -DPREFBAR_DEBUG_NOTIFY="${PREFBAR_DEBUG_NOTIFY}" \
   -DPREFBAR_ENABLE_WEB="${PREFBAR_ENABLE_WEB}"
 
@@ -67,6 +68,7 @@ for artifact in "${CONTROLLER}" "${RENDERER}"; do
 done
 
 PREFBAR_DEBUG_NOTIFY="${PREFBAR_DEBUG_NOTIFY}" \
+PREFBAR_ENABLE_WEB="${PREFBAR_ENABLE_WEB}" \
   python3 "${ROOT}/scripts/tools/verify_release.py" "${CONTROLLER}" "${RENDERER}"
 
 OBJDUMP_TOOL="${OBJDUMP:-}"

@@ -1,3 +1,4 @@
+// Copyright (C) 2026 X1NONs
 // SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * PrefBar telemetry engine. Runs as a thread inside the controller process.
@@ -58,6 +59,7 @@
 #include <ps5/nid.h>
 #endif
 #include "prefbar/telemetry_wire.h"
+#include "prefbar/fan_target.h"
 #ifndef PREFBAR_SIM
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -112,8 +114,9 @@ static uint64_t now_ns(void)
 /* ------------------------------------------------------- debug events
  * dbg_event() is the single entry point. Each event is appended to
  * <DATA_DIR>/debug.log and, when its level is <= "debug_notify" from
- * prefbar.conf, shown as a system toast.
- *   debug_notify = 0 off | 1 errors | 2 +warnings | 3 +milestones (default) | 4 +trace
+ * prefbar.conf, shown as a system toast. Startup-category toasts use
+ * "startup_notification" independently of the regular event verbosity.
+ *   debug_notify = 0 off | 1 errors | 2 +warnings | 3 +milestones | 4 +trace
  * Flood protection: one event per key per cooldown, and at most DBG_MAX_TOASTS
  * toasts per run, so a fault loop can never bury the screen in notifications.
  * Safe to call from the controller thread and the sampler thread at once.
@@ -126,7 +129,7 @@ static uint64_t now_ns(void)
 #define DBG_MAX_KEYS 40
 #define DBG_MAX_TOASTS 30
 #define DBG_LOG_MAX (64 * 1024)
-#define DBG_STARTUP_NOTICE_DELAY_NS (3ull * 1000000000ull)
+#define DBG_STARTUP_NOTICE_DELAY_NS (1500000000ull)
 
 #if defined(PREFBAR_SIM)
 /* host simulation: show toasts on stderr so the logic can be tested */
@@ -369,6 +372,9 @@ static int migration_config_key_index(const char *line)
         "overlay_horizontal_spacing",
         "overlay_horizontal_align",
         "overlay_format",
+        "text_opacity",
+        "background_enabled",
+        "background_opacity",
         "show_frametime",
         "show_1percent_low",
         "show_cpu_usage",
@@ -377,6 +383,8 @@ static int migration_config_key_index(const char *line)
         "show_ram",
         "show_vram",
         "show_power",
+        "show_m2_temp",
+        "m2_temp_label",
         "show_cpu_clock",
         "show_gpu_clock",
         "gpu_temp_label",
@@ -410,7 +418,7 @@ static int migration_config_key_index(const char *line)
  */
 static void deduplicate_migrated_config_options(void)
 {
-    enum { KEY_COUNT = 16 };
+    enum { KEY_COUNT = 21 };
     config_migration_line_t *lines =
         (config_migration_line_t *)calloc(PREFBAR_CONFIG_MAX_LINES, sizeof(*lines));
     if (!lines)
@@ -643,6 +651,12 @@ static void migrate_config_options(void)
         !read_config_value("overlay_horizontal_align", value, sizeof(value));
     const int add_overlay_format =
         !read_config_value("overlay_format", value, sizeof(value));
+    const int add_text_opacity =
+        !read_config_value("text_opacity", value, sizeof(value));
+    const int add_background_enabled =
+        !read_config_value("background_enabled", value, sizeof(value));
+    const int add_background_opacity =
+        !read_config_value("background_opacity", value, sizeof(value));
 
     const int add_show_frametime =
         !read_config_value("show_frametime", value, sizeof(value));
@@ -660,6 +674,10 @@ static void migrate_config_options(void)
         !read_config_value("show_vram", value, sizeof(value));
     const int add_show_power =
         !read_config_value("show_power", value, sizeof(value));
+    const int add_show_m2_temp =
+        !read_config_value("show_m2_temp", value, sizeof(value));
+    const int add_m2_temp_label =
+        !read_config_value("m2_temp_label", value, sizeof(value));
     const int add_show_cpu_clock =
         !read_config_value("show_cpu_clock", value, sizeof(value));
     const int add_show_gpu_clock =
@@ -670,11 +688,13 @@ static void migrate_config_options(void)
         !read_config_value("warning_notifications", value, sizeof(value));
 
     if (!add_warning_notifications && !add_overlay_horizontal && !add_overlay_horizontal_spacing &&
-        !add_overlay_horizontal_align && !add_overlay_format && !add_show_frametime &&
+        !add_overlay_horizontal_align && !add_overlay_format && !add_text_opacity &&
+        !add_background_enabled && !add_background_opacity &&
+        !add_show_frametime &&
         !add_show_1percent_low && !add_show_cpu_usage && !add_show_cpu_temp &&
         !add_show_gpu_temp && !add_show_ram && !add_show_vram &&
-        !add_show_power && !add_show_cpu_clock && !add_show_gpu_clock &&
-        !add_gpu_temp_label)
+        !add_show_power && !add_show_m2_temp && !add_m2_temp_label &&
+        !add_show_cpu_clock && !add_show_gpu_clock && !add_gpu_temp_label)
     {
         update_config_header();
         return;
@@ -690,7 +710,8 @@ static void migrate_config_options(void)
         (void)fputs("\n[notifications]\nwarning_notifications=0\n", f);
 
     if (add_overlay_horizontal || add_overlay_horizontal_spacing ||
-        add_overlay_horizontal_align || add_overlay_format)
+        add_overlay_horizontal_align || add_overlay_format || add_text_opacity ||
+        add_background_enabled || add_background_opacity)
     {
         (void)fputs("\n[overlay]\n", f);
         if (add_overlay_horizontal)
@@ -701,11 +722,18 @@ static void migrate_config_options(void)
             (void)fputs("overlay_horizontal_align=center\n", f);
         if (add_overlay_format)
             (void)fputs("overlay_format=compact\n", f);
+        if (add_text_opacity)
+            (void)fputs("text_opacity=100\n", f);
+        if (add_background_enabled)
+            (void)fputs("background_enabled=1\n", f);
+        if (add_background_opacity)
+            (void)fputs("background_opacity=70\n", f);
     }
 
     if (add_show_frametime || add_show_1percent_low || add_show_cpu_usage ||
         add_show_cpu_temp || add_show_gpu_temp || add_show_ram || add_show_vram ||
-        add_show_power || add_show_cpu_clock || add_show_gpu_clock || add_gpu_temp_label)
+        add_show_power || add_show_m2_temp || add_m2_temp_label ||
+        add_show_cpu_clock || add_show_gpu_clock || add_gpu_temp_label)
     {
         (void)fputs("\n[telemetry]\n", f);
         if (add_show_frametime)
@@ -724,6 +752,10 @@ static void migrate_config_options(void)
             fprintf(f, "show_vram=%d\n", legacy_show_memory);
         if (add_show_power)
             (void)fputs("show_power=1\n", f);
+        if (add_show_m2_temp)
+            (void)fputs("show_m2_temp=1\n", f);
+        if (add_m2_temp_label)
+            (void)fputs("m2_temp_label=m2\n", f);
         if (add_show_cpu_clock)
             (void)fputs("show_cpu_clock=1\n", f);
         if (add_show_gpu_clock)
@@ -752,12 +784,15 @@ static void ensure_default_config_file(void)
         "startup_notification=1\n"
         "error_notifications=1\n"
         "warning_notifications=0\n"
-        "debug_notifications=1\n"
-        "debug_notify=3\n"
+        "debug_notifications=0\n"
+        "debug_notify=1\n"
         "notify_sec=0\n\n"
         "[overlay]\n"
         "overlay=1\n"
         "text_color=#F2F2F2\n"
+        "text_opacity=100\n"
+        "background_enabled=1\n"
+        "background_opacity=70\n"
         "text_shadow=1\n"
         "overlay_mode=0\n"
         "overlay_font=26\n"
@@ -767,7 +802,8 @@ static void ensure_default_config_file(void)
         "overlay_horizontal=0\n"
         "overlay_horizontal_spacing=medium\n"
         "overlay_horizontal_align=center\n"
-        "overlay_format=compact\n\n"
+        "overlay_format=compact\n"
+        "overlay_spacing=tight\n\n"
         "[telemetry]\n"
         "sensors=1\n"
         "show_fps=1\n"
@@ -782,7 +818,11 @@ static void ensure_default_config_file(void)
         "show_fan_duty=1\n"
         "show_ram=1\n"
         "show_vram=1\n"
-        "show_power=1\n\n"
+        "show_power=1\n"
+        "show_m2_temp=1\n"
+        "m2_temp_label=m2\n\n"
+        "[cooling]\n"
+        "fan_target_temperature=system\n\n"
         "[input]\n"
         "touchpad_toggle=1\n\n"
         "[diagnostics]\n"
@@ -827,12 +867,12 @@ static void dbg_init_locked(void)
     g_dbg.notify_level = DBG_INFO;
     g_dbg.t0 = now_ns();
     ensure_default_config_file();
-    g_dbg.notify_level = read_config_int("debug_notify", 3, 0, DBG_TRACE);
+    g_dbg.notify_level = read_config_int("debug_notify", 1, 0, DBG_TRACE);
     g_dbg.notifications_enabled = read_config_int("notifications", 1, 0, 1);
     g_dbg.startup_notification = read_config_int("startup_notification", 1, 0, 1);
     g_dbg.error_notifications = read_config_int("error_notifications", 1, 0, 1);
     g_dbg.warning_notifications = read_config_int("warning_notifications", 0, 0, 1);
-    g_dbg.debug_notifications = read_config_int("debug_notifications", 1, 0, 1);
+    g_dbg.debug_notifications = read_config_int("debug_notifications", 0, 0, 1);
 }
 
 /* caller holds the lock; keeps debug.log under DBG_LOG_MAX (+ one .1 backup) */
@@ -872,7 +912,7 @@ static void dbg_startup_tick(void)
     {
         g_dbg.startup_notice_sent = 1;
         if (g_dbg.notifications_enabled && g_dbg.startup_notification &&
-            g_dbg.notify_level >= DBG_INFO && g_dbg.toasts < DBG_MAX_TOASTS)
+            g_dbg.toasts < DBG_MAX_TOASTS)
         {
             ++g_dbg.toasts;
             send_attribution = 1;
@@ -887,7 +927,8 @@ static void dbg_startup_tick(void)
 #endif
 }
 
-static void dbg_vevent(int level, const char *key, const char *fmt, va_list ap)
+static void dbg_vevent_category(
+    int level, const char *key, const char *fmt, va_list ap, int startup_category)
 {
     dbg_startup_tick();
     uint32_t h = dbg_hash(key);
@@ -936,21 +977,24 @@ static void dbg_vevent(int level, const char *key, const char *fmt, va_list ap)
         snprintf(msg + l, sizeof msg - l, " (+%u more)", supp);
     }
     dbg_log_locked(t, level, key, msg);
-    const int category_enabled = (level == DBG_ERR)
-                                      ? g_dbg.error_notifications
-                                      : level == DBG_WARN
-                                            ? g_dbg.warning_notifications
-                                            : g_dbg.debug_notifications;
+    const int category_enabled = startup_category
+                                      ? g_dbg.startup_notification
+                                      : (level == DBG_ERR)
+                                            ? g_dbg.error_notifications
+                                            : level == DBG_WARN
+                                                  ? g_dbg.warning_notifications
+                                                  : g_dbg.debug_notifications;
+    const int verbosity_enabled = startup_category || level <= g_dbg.notify_level;
 #if defined(PREFBAR_SIM)
     if (g_dbg.notifications_enabled && category_enabled &&
-        level <= g_dbg.notify_level && g_dbg.toasts < DBG_MAX_TOASTS)
+        verbosity_enabled && g_dbg.toasts < DBG_MAX_TOASTS)
     {
         g_dbg.toasts++;
         toast = 1;
     }
 #else
     if (g_dbg.startup_notice_sent && g_dbg.notifications_enabled && category_enabled &&
-        level <= g_dbg.notify_level && g_dbg.toasts < DBG_MAX_TOASTS)
+        verbosity_enabled && g_dbg.toasts < DBG_MAX_TOASTS)
     {
         g_dbg.toasts++;
         toast = 1;
@@ -975,12 +1019,29 @@ static void dbg_vevent(int level, const char *key, const char *fmt, va_list ap)
     }
 }
 
+static void dbg_vevent(int level, const char *key, const char *fmt, va_list ap)
+{
+    dbg_vevent_category(level, key, fmt, ap, 0);
+}
+
 static void dbg_event(int level, const char *key, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void dbg_event(int level, const char *key, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
     dbg_vevent(level, key, fmt, ap);
+    va_end(ap);
+}
+
+/* Controller lifecycle success toasts belong to the startup category, not
+ * the general informational/debug category. */
+void prefbar_startup_event(const char *key, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+void prefbar_startup_event(const char *key, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    dbg_vevent_category(DBG_INFO, key, fmt, ap, 1);
     va_end(ap);
 }
 
@@ -1413,9 +1474,17 @@ static int sceKernelGetCpuTemperature(int *t)
     *t = 60 + (int)sim_elapsed();
     return 0;
 }
+static int g_sim_m2_temp_rc = 0;
+static int g_sim_m2_temp_value = -1;
 static int sceKernelGetSocSensorTemperature(int id, int *t)
 {
-    (void)id;
+    if (id == 2)
+    {
+        if (g_sim_m2_temp_rc != 0)
+            return g_sim_m2_temp_rc;
+        *t = g_sim_m2_temp_value >= 0 ? g_sim_m2_temp_value : 55 + (int)sim_elapsed();
+        return 0;
+    }
     *t = 55 + (int)sim_elapsed();
     return 0;
 }
@@ -1615,6 +1684,8 @@ typedef struct
 {
     int have_cpu_temp, cpu_temp;
     int have_soc_temp, soc_temp;
+    int have_m2_temp, m2_temp;
+    int m2_temp_api_present, m2_temp_rc, m2_temp_raw;
     int have_cpu_clock, cpu_clock_mhz;
     int have_gpu_clock, gpu_clock_mhz;
     int have_fan, fan;
@@ -1826,6 +1897,22 @@ static void sensors_read(sensors_t *s, cpuu_t *c, uint64_t t_ns)
         s->soc_temp = v;
     }
 
+    /* SoC sensor channel 2 is used for the M.2 NVMe expansion drive. Keep
+     * it independent from sensor 0 and reject implausible/unavailable values. */
+    s->m2_temp_rc = -1;
+    if (SYM_PRESENT(sceKernelGetSocSensorTemperature))
+    {
+        s->m2_temp_api_present = 1;
+        v = 0;
+        s->m2_temp_rc = sceKernelGetSocSensorTemperature(2, &v);
+        s->m2_temp_raw = v;
+        if (s->m2_temp_rc == 0 && v >= 20 && v <= 130)
+        {
+            s->have_m2_temp = 1;
+            s->m2_temp = v;
+        }
+    }
+
     /* CPU frequency API returns Hz; SoC clock domain 20 reports GPU MHz. */
     if (cpu_frequency_api_present())
     {
@@ -1925,7 +2012,7 @@ static void format_perf(const report_t *r, char *buf, size_t n)
             r->fps, r->avg_ms, r->low1_fps, r->max_ms, r->hitches);
 }
 
-static void format_sensors(const sensors_t *s, int gpu_temp_label_soc, char *buf, size_t n)
+static void format_sensors(const sensors_t *s, int gpu_temp_label_soc, int m2_temp_label_ssd, char *buf, size_t n)
 {
     buf[0] = 0;
     const char *sep = "";
@@ -1983,6 +2070,11 @@ static void format_sensors(const sensors_t *s, int gpu_temp_label_soc, char *buf
         app(buf, n, "%sVRAM %.0f%% (%d/%d MB)", sep, s->vram_pct, s->vram_used_mb, s->vram_total_mb);
         sep = " | ";
     }
+    if (s->have_m2_temp)
+    {
+        app(buf, n, "%s%s %dC", sep, m2_temp_label_ssd ? "SSD" : "M.2", s->m2_temp);
+        sep = " | ";
+    }
     if (!*sep)
         app(buf, n, "sensors: none available");
 }
@@ -2007,6 +2099,13 @@ static void format_kv(const report_t *r, const sensors_t *s, char *buf, size_t n
     buf[0] = 0;
     app(buf, n, "ts=%lld\n", (long long)time(NULL));
     app(buf, n, "idle=%d\n", r->idle);
+    app(buf, n, "m2_temp_available=%d\nm2_temp_api_present=%d\nm2_temp_rc=%d\n",
+        s->have_m2_temp, s->m2_temp_api_present,
+        s->m2_temp_api_present ? s->m2_temp_rc : -1);
+    if (s->m2_temp_api_present)
+        app(buf, n, "m2_temp_raw_c=%d\n", s->m2_temp_raw);
+    if (s->have_m2_temp)
+        app(buf, n, "m2_temp_c=%d\n", s->m2_temp);
     if (!r->idle)
     {
         app(buf, n, "fps=%.1f\nframetime_ms=%.2f\nlow1_fps=%.1f\nmax_ms=%.2f\nhitches=%d\n",
@@ -2055,6 +2154,8 @@ static void write_file_atomic(const char *name, const char *text)
 /* overlay format values are stable config tokens: compact is the new default. */
 #define PREFBAR_OVERLAY_FORMAT_COMPACT 0
 #define PREFBAR_OVERLAY_FORMAT_CLASSIC 1
+#define PREFBAR_OVERLAY_FORMAT_GRID 2   /* aligned columns, dim labels            */
+#define PREFBAR_OVERLAY_FORMAT_PC 3     /* PC-style card with colour-coded values */
 
 /* runtime configuration (loaded from <DATA_DIR>/prefbar.conf) */
 typedef struct
@@ -2064,14 +2165,18 @@ typedef struct
     int notifications, startup_notification, error_notifications;
     int warning_notifications, debug_notifications;
     int debug_notify;
-    int text_shadow;
+    int text_shadow, text_opacity;
+    int background_enabled, background_opacity;
     int show_fps, show_frametime, show_1percent_low;
     int show_cpu_usage, show_cpu_temp, show_cpu_clock;
     int show_gpu_temp, show_gpu_clock, show_fan_duty;
     int gpu_temp_label_soc;
     int show_ram, show_vram, show_power;
+    int show_m2_temp, m2_temp_label_ssd;
+    int fan_target_temperature;
     int overlay_horizontal, overlay_horizontal_spacing, overlay_horizontal_align;
     int overlay_format;
+    int overlay_spacing;   /* PREFBAR_SPACING_*: distance between stacked rows */
     int touchpad_toggle;
     float text_r, text_g, text_b;
 } config_t;
@@ -2169,12 +2274,155 @@ static void append_compact_value(char *values, size_t values_size,
     app(values, values_size, "%s", value);
 }
 
+/* ------------------------------------------------------------ table rows
+ * Grid and PC layouts send rows made of cells joined by PREFBAR_CELL_SEP. Each
+ * cell may start with a PREFBAR_ST_* style byte. The renderer lines the cells
+ * up into columns and colours them; it never has to parse a reading. */
+static void table_cell(char *row, size_t size, unsigned char style, const char *fmt, ...)
+{
+    size_t len = strlen(row);
+    if (len >= size - 1)
+        return;
+    if (len > 0)
+        row[len++] = PREFBAR_CELL_SEP;
+    if (style && len < size - 1)
+        row[len++] = (char)style;
+    row[len] = '\0';
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(row + len, size - len, fmt, ap);
+    va_end(ap);
+}
+
+/* Value style: colour-coded in the PC card, neutral in the grid. */
+static unsigned char table_value_style(int pc, int level)
+{
+    return pc ? prefbar_style_for_level(level, 0) : (unsigned char)PREFBAR_ST_VALUE;
+}
+
+static unsigned char table_label_style(int pc, unsigned char category)
+{
+    return pc ? category : (unsigned char)PREFBAR_ST_LABEL;
+}
+
+static void build_table_rows(const config_t *cfg, const report_t *r, const sensors_t *s,
+                             char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN], int *n, int pc)
+{
+    char row[PREFBAR_ROW_LEN];
+    const int sensors = cfg->sensors;
+    const char *m2_label = cfg->m2_temp_label_ssd ? "SSD" : "M.2";
+
+    /* Frame row. The PC card leads with a large, colour-coded frame rate. */
+    row[0] = '\0';
+    if (cfg->show_fps && pc)
+    {
+        if (r->idle)
+            table_cell(row, sizeof row, PREFBAR_ST_BIG_VALUE, "--");
+        else
+            table_cell(row, sizeof row,
+                       prefbar_style_for_level(prefbar_level_fps(r->fps), 1), "%.0f", r->fps);
+        table_cell(row, sizeof row, PREFBAR_ST_FRAME, "FPS");
+    }
+    else if (cfg->show_fps)
+    {
+        table_cell(row, sizeof row, PREFBAR_ST_LABEL, "FPS");
+        table_cell(row, sizeof row, PREFBAR_ST_VALUE, r->idle ? "--" : "%.1f", r->fps);
+    }
+    else if (cfg->show_frametime || cfg->show_1percent_low)
+    {
+        table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_FRAME), "FRAME");
+    }
+    if (cfg->show_frametime)
+        table_cell(row, sizeof row, PREFBAR_ST_VALUE, r->idle ? "--" : "%.1fms", r->avg_ms);
+    if (cfg->show_1percent_low)
+        table_cell(row, sizeof row, PREFBAR_ST_VALUE, r->idle ? "1%%L --" : "1%%L %.1f", r->low1_fps);
+    append_overlay_row(rows, n, row);
+
+    row[0] = '\0';
+    if (sensors && cfg->show_cpu_usage && s->have_cpu)
+    {
+        table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_CPU), "CPU");
+        table_cell(row, sizeof row, table_value_style(pc, prefbar_level_load(s->cpu_avg)),
+                   "%.0f%%", s->cpu_avg);
+    }
+    if (sensors && cfg->show_cpu_temp && s->have_cpu_temp)
+    {
+        if (!row[0])
+            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_CPU), "CPU");
+        table_cell(row, sizeof row, table_value_style(pc, prefbar_level_temp(s->cpu_temp)),
+                   "%dC", s->cpu_temp);
+    }
+    if (sensors && cfg->show_cpu_clock && s->have_cpu_clock)
+    {
+        if (!row[0])
+            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_CPU), "CPU");
+        table_cell(row, sizeof row, PREFBAR_ST_VALUE, "%dMHz", s->cpu_clock_mhz);
+    }
+    append_overlay_row(rows, n, row);
+
+    row[0] = '\0';
+    {
+        const int temp = sensors && cfg->show_gpu_temp && s->have_soc_temp;
+        const int clock = sensors && cfg->show_gpu_clock && s->have_gpu_clock;
+        if (temp || clock)
+            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_GPU), "GPU");
+        if (clock && cfg->gpu_temp_label_soc)
+            table_cell(row, sizeof row, PREFBAR_ST_VALUE, "%dMHz", s->gpu_clock_mhz);
+        if (temp)
+            table_cell(row, sizeof row, table_value_style(pc, prefbar_level_temp(s->soc_temp)),
+                       cfg->gpu_temp_label_soc ? "SoC %dC" : "%dC", s->soc_temp);
+        if (clock && !cfg->gpu_temp_label_soc)
+            table_cell(row, sizeof row, PREFBAR_ST_VALUE, "%dMHz", s->gpu_clock_mhz);
+    }
+    append_overlay_row(rows, n, row);
+
+    row[0] = '\0';
+    if (sensors && cfg->show_ram && s->have_ram)
+    {
+        const double used = (double)s->ram_used_mb / 1024.0;
+        const double total = (double)s->ram_total_mb / 1024.0;
+        const double pct = s->ram_total_mb > 0 ? 100.0 * s->ram_used_mb / s->ram_total_mb : 0.0;
+        table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_MEM), "MEM");
+        table_cell(row, sizeof row, table_value_style(pc, prefbar_level_load(pct)),
+                   "%.1f/%.1fG", used, total);
+    }
+    if (sensors && cfg->show_vram && s->have_vram)
+    {
+        if (!row[0])
+            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_MEM), "MEM");
+        table_cell(row, sizeof row, table_value_style(pc, prefbar_level_load(s->vram_pct)),
+                   "VRAM %.0f%%", s->vram_pct);
+    }
+    append_overlay_row(rows, n, row);
+
+    row[0] = '\0';
+    {
+        const int fan = sensors && cfg->show_fan_duty && s->have_fan;
+        const int power = sensors && cfg->show_power && s->have_power;
+        const int m2 = sensors && cfg->show_m2_temp && s->m2_temp_api_present;
+        if (fan || power || m2)
+            table_cell(row, sizeof row, table_label_style(pc, PREFBAR_ST_SYS), "SYS");
+        if (fan)
+            table_cell(row, sizeof row, table_value_style(pc, prefbar_level_load(s->fan)),
+                       "FAN %d%%", s->fan);
+        if (power)
+            table_cell(row, sizeof row, PREFBAR_ST_VALUE, "PWR %.0fW", s->power_w);
+        if (m2 && s->have_m2_temp)
+            table_cell(row, sizeof row, table_value_style(pc, prefbar_level_ssd_temp(s->m2_temp)),
+                       "%s %dC", m2_label, s->m2_temp);
+        else if (m2)
+            table_cell(row, sizeof row, PREFBAR_ST_VALUE, "%s N/A", m2_label);
+    }
+    append_overlay_row(rows, n, row);
+}
+
 static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s,
                       char rows[PREFBAR_ROWS][PREFBAR_ROW_LEN])
 {
     int n = 0;
     char row[PREFBAR_ROW_LEN];
     char values[PREFBAR_ROW_LEN];
+    const char *m2_label = cfg->m2_temp_label_ssd ? "SSD" : "M.2";
     memset(rows, 0, sizeof(char) * PREFBAR_ROWS * PREFBAR_ROW_LEN);
 
     if (cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_CLASSIC)
@@ -2246,7 +2494,21 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
         snprintf(row, sizeof row, "PWR %.0fW", s->power_w);
         append_overlay_row(rows, &n, row);
     }
+    if (cfg->sensors && cfg->show_m2_temp && s->m2_temp_api_present)
+    {
+        if (s->have_m2_temp)
+            snprintf(row, sizeof row, "%s %dC", m2_label, s->m2_temp);
+        else
+            snprintf(row, sizeof row, "%s N/A", m2_label);
+        append_overlay_row(rows, &n, row);
+    }
 
+    }
+    else if (cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_GRID ||
+             cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC)
+    {
+        build_table_rows(cfg, r, s, rows, &n,
+                         cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC);
     }
     else
     {
@@ -2311,6 +2573,13 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
             append_compact_value(values, sizeof values, "FAN %d%%", s->fan);
         if (cfg->sensors && cfg->show_power && s->have_power)
             append_compact_value(values, sizeof values, "PWR %.0fW", s->power_w);
+        if (cfg->sensors && cfg->show_m2_temp && s->m2_temp_api_present)
+        {
+            if (s->have_m2_temp)
+                append_compact_value(values, sizeof values, "%s %dC", m2_label, s->m2_temp);
+            else
+                append_compact_value(values, sizeof values, "%s N/A", m2_label);
+        }
         if (values[0]) {
             snprintf(row, sizeof row, "SYS: %s", values);
             append_overlay_row(rows, &n, row);
@@ -2319,10 +2588,17 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
 
     if (cfg->ov_mode == 1 && cfg->sensors)
     {
+        /* Debug rows are free text; in a table layout they are one dim,
+         * left-aligned cell. */
+        const char debug_prefix[2] = {
+            (cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_GRID ||
+             cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC)
+                ? (char)PREFBAR_ST_LABEL : '\0',
+            '\0'};
         if (cfg->show_cpu_usage && s->have_cpu)
         {
             row[0] = '\0';
-            snprintf(row, sizeof row, "cores:");
+            snprintf(row, sizeof row, "%scores:", debug_prefix);
             for (int i = 0; i < NCORES; ++i)
             {
                 if (s->core_ok[i])
@@ -2335,7 +2611,7 @@ static int build_rows(const config_t *cfg, const report_t *r, const sensors_t *s
         if (s->dbg_have)
         {
             row[0] = '\0';
-            snprintf(row, sizeof row, "idle/dt:");
+            snprintf(row, sizeof row, "%sidle/dt:", debug_prefix);
             for (int i = 0; i < NCORES; ++i)
                 app(row, sizeof row, " %.2f", (double)s->dbg_ratio[i]);
             append_overlay_row(rows, &n, row);
@@ -2370,7 +2646,11 @@ static void overlay_send(const config_t *cfg, char rows[PREFBAR_ROWS][PREFBAR_RO
     p.rows = (uint8_t)n;
     uint8_t horizontal_spacing_flags = 0;
     uint8_t horizontal_alignment_flags = 0;
-    if (cfg->overlay_horizontal)
+    const int table_layout = cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_GRID ||
+                             cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC;
+    /* Table layouts are vertical cards; horizontal bars only exist as text. */
+    const int horizontal = cfg->overlay_horizontal && !table_layout;
+    if (horizontal)
     {
         if (cfg->overlay_horizontal_spacing == PREFBAR_HORIZONTAL_SPACING_SHORT)
             horizontal_spacing_flags = PREFBAR_WIRE_FLAG_HORIZONTAL_GAP_SHORT;
@@ -2387,7 +2667,7 @@ static void overlay_send(const config_t *cfg, char rows[PREFBAR_ROWS][PREFBAR_RO
     p.flags = (uint8_t)((cfg->text_shadow ? PREFBAR_WIRE_FLAG_TEXT_SHADOW : 0u) |
                         (cfg->touchpad_toggle ? PREFBAR_WIRE_FLAG_TOUCHPAD_TOGGLE : 0u) |
                         (cfg->overlay ? PREFBAR_WIRE_FLAG_OVERLAY_ENABLED : 0u) |
-                        (cfg->overlay_horizontal ? PREFBAR_WIRE_FLAG_HORIZONTAL : 0u) |
+                        (horizontal ? PREFBAR_WIRE_FLAG_HORIZONTAL : 0u) |
                         horizontal_spacing_flags | horizontal_alignment_flags);
     p.font_size = (uint16_t)cfg->ov_font;
     p.margin_x = (float)cfg->ov_x;
@@ -2395,7 +2675,13 @@ static void overlay_send(const config_t *cfg, char rows[PREFBAR_ROWS][PREFBAR_RO
     p.r = cfg->text_r;
     p.g = cfg->text_g;
     p.b = cfg->text_b;
-    p.a = 1.0f;
+    p.a = (float)cfg->text_opacity / 100.0f;
+    p.background_enabled = (uint8_t)cfg->background_enabled;
+    p.background_opacity = (uint8_t)cfg->background_opacity;
+    p.layout = (uint8_t)(cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_GRID ? PREFBAR_LAYOUT_GRID
+                         : cfg->overlay_format == PREFBAR_OVERLAY_FORMAT_PC  ? PREFBAR_LAYOUT_PC
+                                                                             : PREFBAR_LAYOUT_TEXT);
+    p.spacing = (uint8_t)cfg->overlay_spacing;
     for (int i = 0; i < n; i++)
     {
         size_t len = strnlen(rows[i], PREFBAR_ROW_LEN - 1);
@@ -2554,6 +2840,9 @@ static void diag_capture(const char *tag, int idx, uint64_t t_ns, uint64_t t0_ns
     dlog("fan: called=%d rc=%d duty_q10=%u chassis_info=0x%016llx duty_pct=%d\n",
          s->fan_called, s->fan_rc, (unsigned)s->fan_duty_q10,
          (unsigned long long)s->fan_chassis, s->have_fan ? s->fan : -1);
+    dlog("m2_temp: api_present=%d channel=2 rc=%d raw_c=%d available=%d value_c=%d\n",
+         s->m2_temp_api_present, s->m2_temp_rc, s->m2_temp_raw,
+         s->have_m2_temp, s->have_m2_temp ? s->m2_temp : -1);
 
     /* 3. memory: the pools etaHEN labels RAM/VRAM, plus a few neighbours */
     if (SYM_PRESENT(get_page_table_stats))
@@ -2586,6 +2875,94 @@ static void diag_capture(const char *tag, int idx, uint64_t t_ns, uint64_t t0_ns
     diag_end();
 }
 
+/* ---------------------------------------------------------------- fan target */
+
+/*
+ * Keep the controller change narrow: read the 28-byte autoservo record,
+ * modify only its target-temperature field, write it, and verify by reading
+ * the record back. This mirrors the interface used by ShadowMountPlus.
+ */
+#if defined(PREFBAR_EMBED) && !defined(PREFBAR_SIM)
+#define PREFBAR_FAN_DEVICE "/dev/icc_fan"
+#define PREFBAR_FAN_GET_AUTOSERVO 0xC01C8F08UL
+#define PREFBAR_FAN_SET_AUTOSERVO 0xC01C8F07UL
+#define PREFBAR_FAN_CONFIG_SIZE 28u
+#define PREFBAR_FAN_SELECTOR 0u
+#define PREFBAR_FAN_TARGET_OFFSET 5u
+
+static int prefbar_fan_get_config(
+    int fd, uint8_t config[PREFBAR_FAN_CONFIG_SIZE]) {
+
+    memset(config, 0, PREFBAR_FAN_CONFIG_SIZE);
+    config[2] = PREFBAR_FAN_SELECTOR;
+    return ioctl(fd, PREFBAR_FAN_GET_AUTOSERVO, config);
+}
+
+static int prefbar_fan_write_target(
+    int fd, uint8_t target_c, uint8_t *previous_target_out) {
+
+    if (!previous_target_out) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    uint8_t current[PREFBAR_FAN_CONFIG_SIZE];
+    uint8_t verified[PREFBAR_FAN_CONFIG_SIZE];
+    if (prefbar_fan_get_config(fd, current) != 0)
+        return -1;
+
+    *previous_target_out = current[PREFBAR_FAN_TARGET_OFFSET];
+    if (*previous_target_out == target_c)
+        return 0;
+
+    current[PREFBAR_FAN_TARGET_OFFSET] = target_c;
+    if (ioctl(fd, PREFBAR_FAN_SET_AUTOSERVO, current) != 0)
+        return -1;
+    if (prefbar_fan_get_config(fd, verified) != 0)
+        return -1;
+    if (verified[PREFBAR_FAN_TARGET_OFFSET] == target_c)
+        return 0;
+
+    errno = EIO;
+    return -1;
+}
+
+static void prefbar_fan_apply_target(int target_c) {
+    if (target_c == PREFBAR_FAN_TARGET_SYSTEM) {
+        dlog("fan: system-managed target selected; no override write\n");
+        return;
+    }
+    if (!prefbar_fan_target_valid(target_c)) {
+        dlog("fan: invalid target %d C; ignoring request\n", target_c);
+        return;
+    }
+
+    const int fd = open(PREFBAR_FAN_DEVICE, O_RDWR | O_DIRECT);
+    if (fd < 0) {
+        dlog("fan: cannot open autoservo device (errno=%d: %s)\n",
+             errno, strerror(errno));
+        return;
+    }
+
+    uint8_t previous_target = 0;
+    const int result = prefbar_fan_write_target(
+        fd, (uint8_t)target_c, &previous_target);
+    const int saved_errno = errno;
+    (void)close(fd);
+    errno = saved_errno;
+
+    if (result != 0) {
+        dlog("fan: target apply failed for %d C (errno=%d: %s)\n",
+             target_c, errno, strerror(errno));
+    } else if (previous_target == target_c) {
+        dlog("fan: target already %d C\n", target_c);
+    } else {
+        dlog("fan: target applied %u C -> %d C\n",
+             (unsigned)previous_target, target_c);
+    }
+}
+#endif
+
 /* ---------------------------------------------------------------- config */
 
 static void config_defaults(config_t *c)
@@ -2609,9 +2986,12 @@ static void config_defaults(config_t *c)
     c->startup_notification = 1;
     c->error_notifications = 1;
     c->warning_notifications = 0;
-    c->debug_notifications = 1;
-    c->debug_notify = 3;
+    c->debug_notifications = 0;
+    c->debug_notify = 1;
     c->text_shadow = 1;
+    c->text_opacity = 100;
+    c->background_enabled = 1;
+    c->background_opacity = 70;
     c->show_fps = 1;
     c->show_frametime = 1;
     c->show_1percent_low = 1;
@@ -2625,10 +3005,14 @@ static void config_defaults(config_t *c)
     c->show_ram = 1;
     c->show_vram = 1;
     c->show_power = 1;
+    c->show_m2_temp = 1;
+    c->m2_temp_label_ssd = 0;
+    c->fan_target_temperature = PREFBAR_FAN_TARGET_SYSTEM;
     c->overlay_horizontal = 0;
     c->overlay_horizontal_spacing = PREFBAR_HORIZONTAL_SPACING_MEDIUM;
     c->overlay_horizontal_align = PREFBAR_HORIZONTAL_ALIGN_CENTER;
     c->overlay_format = PREFBAR_OVERLAY_FORMAT_COMPACT;
+    c->overlay_spacing = PREFBAR_SPACING_TIGHT;
     c->touchpad_toggle = 1;
     c->text_r = 0.95f;
     c->text_g = 0.95f;
@@ -2683,11 +3067,10 @@ static void config_apply_value(config_t *c, const char *key, const char *value)
     CONFIG_INT("overlay_font", ov_font, 26, 10, 96)
     if (strcmp(key, "overlay_corner") == 0)
     {
-        const int corner = config_int_value(value, PREFBAR_CORNER_TL,
-                                            PREFBAR_CORNER_TL, PREFBAR_CORNER_BL);
-        c->ov_corner = corner == PREFBAR_CORNER_BL
-                           ? PREFBAR_CORNER_BL
-                           : PREFBAR_CORNER_TL;
+        c->ov_corner = config_int_value(value,
+                                        PREFBAR_CORNER_TL,
+                                        PREFBAR_CORNER_TL,
+                                        PREFBAR_CORNER_BR);
         return;
     }
     CONFIG_INT("overlay_x", ov_x, 24, 0, 1800)
@@ -2696,9 +3079,12 @@ static void config_apply_value(config_t *c, const char *key, const char *value)
     CONFIG_INT("startup_notification", startup_notification, 1, 0, 1)
     CONFIG_INT("error_notifications", error_notifications, 1, 0, 1)
     CONFIG_INT("warning_notifications", warning_notifications, 0, 0, 1)
-    CONFIG_INT("debug_notifications", debug_notifications, 1, 0, 1)
-    CONFIG_INT("debug_notify", debug_notify, 3, 0, DBG_TRACE)
+    CONFIG_INT("debug_notifications", debug_notifications, 0, 0, 1)
+    CONFIG_INT("debug_notify", debug_notify, 1, 0, DBG_TRACE)
     CONFIG_INT("text_shadow", text_shadow, 1, 0, 1)
+    CONFIG_INT("text_opacity", text_opacity, 100, 0, 100)
+    CONFIG_INT("background_enabled", background_enabled, 1, 0, 1)
+    CONFIG_INT("background_opacity", background_opacity, 70, 0, 100)
     CONFIG_INT("show_fps", show_fps, 1, 0, 1)
     CONFIG_INT("show_frametime", show_frametime, 1, 0, 1)
     CONFIG_INT("show_1percent_low", show_1percent_low, 1, 0, 1)
@@ -2716,15 +3102,39 @@ static void config_apply_value(config_t *c, const char *key, const char *value)
     }
     CONFIG_INT("show_gpu_clock", show_gpu_clock, 1, 0, 1)
     CONFIG_INT("show_fan_duty", show_fan_duty, 1, 0, 1)
+    if (strcmp(key, "fan_target_temperature") == 0)
+    {
+        int target_c = PREFBAR_FAN_TARGET_SYSTEM;
+        if (prefbar_fan_target_parse(value, &target_c))
+            c->fan_target_temperature = target_c;
+        return;
+    }
     CONFIG_INT("show_ram", show_ram, 1, 0, 1)
     CONFIG_INT("show_vram", show_vram, 1, 0, 1)
     CONFIG_INT("show_power", show_power, 1, 0, 1)
+    CONFIG_INT("show_m2_temp", show_m2_temp, 1, 0, 1)
+    if (strcmp(key, "m2_temp_label") == 0)
+    {
+        if (strcmp(value, "m2") == 0)
+            c->m2_temp_label_ssd = 0;
+        else if (strcmp(value, "ssd") == 0)
+            c->m2_temp_label_ssd = 1;
+        return;
+    }
     CONFIG_INT("overlay_horizontal", overlay_horizontal, 0, 0, 1)
     if (strcmp(key, "overlay_format") == 0)
     {
-        c->overlay_format = strcmp(value, "classic") == 0
-                                ? PREFBAR_OVERLAY_FORMAT_CLASSIC
-                                : PREFBAR_OVERLAY_FORMAT_COMPACT;
+        c->overlay_format = strcmp(value, "classic") == 0 ? PREFBAR_OVERLAY_FORMAT_CLASSIC
+                          : strcmp(value, "grid") == 0    ? PREFBAR_OVERLAY_FORMAT_GRID
+                          : strcmp(value, "pc") == 0      ? PREFBAR_OVERLAY_FORMAT_PC
+                                                          : PREFBAR_OVERLAY_FORMAT_COMPACT;
+        return;
+    }
+    if (strcmp(key, "overlay_spacing") == 0)
+    {
+        c->overlay_spacing = strcmp(value, "normal") == 0 ? PREFBAR_SPACING_NORMAL
+                           : strcmp(value, "loose") == 0  ? PREFBAR_SPACING_LOOSE
+                                                          : PREFBAR_SPACING_TIGHT;
         return;
     }
     if (strcmp(key, "overlay_horizontal_align") == 0)
@@ -2803,6 +3213,7 @@ static void apply_debug_config(const config_t *cfg)
     DBG_UNLOCK();
 }
 
+#if defined(PREFBAR_EMBED)
 static int reload_config(config_t *active)
 {
     config_t candidate;
@@ -2812,6 +3223,7 @@ static int reload_config(config_t *active)
     apply_debug_config(active);
     return 1;
 }
+#endif
 
 /* ------------------------------------------------------------------ main */
 static volatile sig_atomic_t g_stop;
@@ -2857,6 +3269,8 @@ static int prefbar_run(int install_signals, int lock)
     char stop_path[160];
     snprintf(stop_path, sizeof stop_path, "%s/STOP", DATA_DIR);
     unlink(stop_path); /* clear a stale stop request */
+    char terminate_path[160];
+    snprintf(terminate_path, sizeof terminate_path, "%s/TERMINATE", DATA_DIR);
 
     config_t cfg;
     int have_conf = load_config(&cfg);
@@ -2936,10 +3350,18 @@ static int prefbar_run(int install_signals, int lock)
     int fps_active = 0, fps_seen = 0; /* frames flowing / ever seen           */
     int reports = 0, ram_noted = 0, cpu_zero_run = 0;
     int game_was_active = 0;
+#if defined(PREFBAR_EMBED) && !defined(PREFBAR_SIM)
     uint64_t applied_config_session_generation = 0;
+#endif
 
     while (!g_stop)
     {
+        /* The controller creates this marker for a full process shutdown. */
+        if (access(terminate_path, F_OK) == 0)
+        {
+            dbg_event(DBG_INFO, "terminate", "Control Center requested process shutdown");
+            break;
+        }
 #if defined(PREFBAR_EMBED) && !defined(PREFBAR_SIM)
         overlay_control_poll();
 #endif
@@ -2952,6 +3374,24 @@ static int prefbar_run(int install_signals, int lock)
             /* One attempt per confirmed game entry; a failed read leaves the
              * current last known-good settings untouched. */
             applied_config_session_generation = session_generation;
+
+            /*
+             * Only a genuine application-session generation change reaches
+             * this path. PID/executable handovers within one app leave the DCE
+             * descriptor, counter picker, and frame history untouched.
+             */
+            memset(&st, 0, sizeof st);
+            last_count = 0;
+            fps_active = 0;
+            fps_seen = 0;
+            dce_pick_reset(&pick);
+            dce_fail_since_ns = 0;
+            dce_error_reported = 0;
+            dce_state = -1;
+            dbg_event(DBG_TRACE, "dce.session.reset",
+                      "reset display-counter baseline for application session %llu",
+                      (unsigned long long)session_generation);
+
             memset(&g_pool_ram, 0, sizeof g_pool_ram);
             memset(&g_pool_vram, 0, sizeof g_pool_vram);
             if (reload_config(&cfg))
@@ -2980,6 +3420,8 @@ static int prefbar_run(int install_signals, int lock)
                           "reload failed for game session %llu; keeping previous settings",
                           (unsigned long long)session_generation);
             }
+            /* Apply the current last-known-good target once per game entry. */
+            prefbar_fan_apply_target(cfg.fan_target_temperature);
         }
 #endif
         uint64_t words[DCE_WORDS];
@@ -3160,7 +3602,7 @@ static int prefbar_run(int install_signals, int lock)
             l2[0] = l3[0] = 0;
             if (cfg.sensors)
             {
-                format_sensors(&sens, cfg.gpu_temp_label_soc, l2, sizeof l2);
+                format_sensors(&sens, cfg.gpu_temp_label_soc, cfg.m2_temp_label_ssd, l2, sizeof l2);
                 format_cores(&sens, l3, sizeof l3);
             }
             snprintf(txt, sizeof txt, "%s\n", l1);
@@ -3210,6 +3652,15 @@ static int prefbar_run(int install_signals, int lock)
 
     dbg_event(DBG_INFO, "exit", "sampler stopped");
 #if defined(PREFBAR_EMBED) && !defined(PREFBAR_SIM)
+    if (access(terminate_path, F_OK) == 0)
+    {
+        /* ShellUI hosts the renderer independently; clear its last frame first. */
+        config_t hidden_cfg = cfg;
+        hidden_cfg.overlay = 0;
+        char empty_rows[PREFBAR_ROWS][PREFBAR_ROW_LEN] = {{0}};
+        overlay_send(&hidden_cfg, empty_rows, 1);
+        write_file_atomic("telemetry.stopped", "overlay hidden\n");
+    }
     if (g_control_fd >= 0)
     {
         close(g_control_fd);

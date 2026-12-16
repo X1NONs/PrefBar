@@ -1,6 +1,6 @@
 # PrefBar 0.3.1: how it works
 
-This document describes the implementation present in the repository. It is not a feature roadmap and does not claim that every firmware path has been tested.
+This document describes the implementation present in the repository.
 
 ## Build model
 
@@ -35,7 +35,7 @@ Host tests are optional and do not produce a PS5 payload:
 make test
 ```
 
-The test sources are under `scripts/tests/`; test executables are created under `build-host/`. The seven host tests cover wire-format validation, diagnostics/configuration, telemetry-pool behavior, adaptive DCE counter selection, touchpad input, ShellUI hook-protocol handling, and crash-strike tracking. They do not compile or exercise the PS5-only Web Control Center backend; that still needs a PS5 SDK build and testing against the server on a console.
+The test sources are under `scripts/tests/`; test executables are created under `build-host/`. The nine portable host tests cover wire-format validation, diagnostics/configuration, telemetry-pool behavior, adaptive DCE counter selection, touchpad input, ShellUI hook-protocol handling, horizontal-layout behavior, crash-strike tracking, and application-session transitions. On Linux, an additional process-snapshot test mocks the KERN_PROC records and `sceKernelGetAppInfo` responses to verify app grouping, secondary executable discovery, PID reuse, and malformed-snapshot handling. These host tests do not validate live PS5 process metadata or compile the PS5-only Web Control Center backend; those still require a PS5 SDK build and console testing.
 
 ## Runtime architecture
 
@@ -70,19 +70,19 @@ flowchart TD
 
 `src/ps5/prefbar_controller.cpp` is the controller entry point. It creates `/data/prefbar` and records startup diagnostics, starts the Web Control Center first when web support is enabled, then starts the embedded telemetry worker and monitors the running PS5 processes. The controller retries a failed Control Center startup and watches the listener during runtime so it can restart it if the worker exits. With `PREFBAR_ENABLE_WEB=OFF`, these web startup and retry paths are compiled out.
 
-The controller asks the system to name its main thread `PrefBar` using `SYS_thr_set_name` and records the return code and `errno`. This is a thread-name request; it does not rename the ELF file or guarantee that every process viewer will display the process as `PrefBar`.
+The controller asks the system to name its main thread `PrefBar.elf` using `SYS_thr_set_name` and records the return code and `errno`. This is a thread-name request intended to make the payload easier to identify in process managers such as PLDmgr; it does not rename the combined release ELF file, and the exact label shown still depends on which process metadata a viewer displays.
 
-The controller waits for stable process observations before starting the renderer. The current source uses a 50 ms polling interval, a 10-sample ShellUI stability gate, and a 3-sample game-process stability gate. Renderer startup is deferred until both ShellUI and a game process have been observed as stable.
+The controller waits for stable process observations before starting the renderer. It polls every 50 ms and retains the 10-sample ShellUI stability gate. Process metadata snapshots run every 250 ms so application identity lookups are not repeated at the UI polling rate. A game application is initially bootstrapped from a unique, non-system process whose `kinfo_proc.ki_comm` is `eboot.bin`; the command field is at offset 447 in the PS5 Payload SDK's FreeBSD-derived `sys/user.h` layout (it is not the thread-name field). The initial process's `sceKernelGetAppInfo` result supplies the application identity. Once identified, PrefBar checks process records against that application's `app_id` (with title ID used only when app-ID metadata is unavailable), so secondary executables and overlapping parent/child processes keep the same session alive. PID and command changes are logged as process transitions and do not increment the application-session generation. Only two seconds of consecutive, complete process snapshots without a matching application process end the session; failed or malformed snapshots pause the exit timer. If multiple unrelated `eboot.bin` candidates are visible before a session is established, PrefBar refuses to pick one arbitrarily. The renderer is installed only after ShellUI and a game application session are stable.
 
 ### 2. Telemetry worker
 
 `src/ps5/telemetry/prefbar_telemetry.c` runs as a thread inside the controller payload. It samples the display flip counter through `/dev/dce` when a game process is ready, maintains frame statistics, queries optional system telemetry APIs, writes status/diagnostic files, and sends overlay rows to the renderer.
 
-The telemetry worker does not read or write game-process memory. The DCE counter is used as the source for frame statistics and is normally read from the 64-bit field at offset 0x08 of the DCE reply. On older firmware, that field may remain unchanged even when the ioctl succeeds; while it has not advanced in the current game, the worker looks for another field that rises at a steady, plausible frame rate (10 to 250 per second, within 12 FPS across two half-second windows). The fallback is dropped after three windows without movement, and offset 0x08 takes priority again as soon as it advances. Common FPS for PS5 reported a counter at offset 0x10 on firmware 4.51; this adaptive fallback addresses the older-firmware reports in issue #17. Field changes are logged as `dce.counter` in `debug.log`. Sensor APIs are optional/weakly linked, so a metric can be unavailable on a particular firmware or runtime environment.
+The telemetry worker does not read or write game-process memory. It retains its DCE descriptor and frame history across process transitions within the same application. A new application-session generation resets the DCE sampling baseline and frame history, so a real app switch does not mix statistics from two games. The DCE counter is used as the source for frame statistics and is normally read from the 64-bit field at offset 0x08 of the DCE reply. On older firmware, that field may remain unchanged even when the ioctl succeeds; while it has not advanced in the current game, the worker looks for another field that rises at a steady, plausible frame rate (10 to 250 per second, within 12 FPS across two half-second windows). The fallback is dropped after three windows without movement, and offset 0x08 takes priority again as soon as it advances. Common FPS for PS5 reported a counter at offset 0x10 on firmware 4.51; this adaptive fallback addresses the older-firmware reports in issue #17. Field changes are logged as `dce.counter` in `debug.log`. Sensor APIs are optional/weakly linked, so a metric can be unavailable on a particular firmware or runtime environment.
 
-Disabled or unavailable metrics are compacted, so later enabled metrics move into the next available row instead of leaving blank gaps. Each FPS, frametime, 1% low, CPU usage, CPU temperature, CPU clock, GPU temperature (SoC sensor 0), GPU clock, fan duty, RAM, VRAM, and power metric has its own switch. This compacted sequence is shared by vertical and horizontal layouts. When all metrics are disabled or unavailable, PrefBar sends an empty row to clear previously displayed text.
+Disabled metrics and unavailable readings are compacted, so later enabled metrics move into the next available row instead of leaving blank gaps. If SoC sensor channel 2 is exposed but returns no valid M.2 reading, the enabled M.2 row displays N/A. Each FPS, frametime, 1% low, CPU usage, CPU temperature, CPU clock, GPU temperature (SoC sensor 0), GPU clock, fan duty, RAM, VRAM, power, and M.2 temperature metric has its own switch. This compacted sequence is shared by vertical and horizontal layouts. When all metrics are disabled or unavailable, PrefBar sends an empty row to clear previously displayed text.
 
-The current overlay can show twelve independently selectable metrics:
+The current overlay can show thirteen independently selectable metrics:
 
 - FPS, average frametime, and 1% low.
 - CPU utilization, CPU temperature, and CPU clock.
@@ -90,18 +90,31 @@ The current overlay can show twelve independently selectable metrics:
 - Fan duty as a percentage.
 - RAM and VRAM readings.
 - SoC APU power consumption in watts when the kernel API is available.
+- M.2 NVMe expansion-drive temperature from SoC sensor channel 2, when exposed by the console.
 
-PrefBar displays this reading as **GPU temperature** by default because that is the familiar, user-friendly label used by existing overlays and tools. The value is obtained from `sceKernelGetSocSensorTemperature(0, ...)`. The API name identifies a SoC sensor, but the PrefBar team has not independently verified the exact physical sensor location or confirmed that it represents the GPU die, edge, or hotspot. We therefore document both facts separately: **GPU temperature** is the default display label; **SoC sensor 0** is the verified API source. The label is configurable without changing the sampled value: set `gpu_temp_label=soc` to restore the previous SoC wording. The key/value status file exports both `gpu_temp_c` (user-facing name) and `soc_temp_c` (source-oriented name); both contain the same sensor reading, not two separate measurements.
+PrefBar displays this reading as **GPU temperature** by default because that is the familiar, user-friendly label used by existing overlays and tools. The value is obtained from `sceKernelGetSocSensorTemperature(0, ...)`. The API name identifies a SoC sensor, but the PrefBar team has not independently verified the exact physical sensor location or confirmed that it represents the GPU die, edge, or hotspot. We therefore document both facts separately: **GPU temperature** is the default display label; **SoC sensor 0** is the verified API source. The label is configurable without changing the sampled value: set `gpu_temp_label=soc` to restore the previous SoC wording. The key/value status file exports both `gpu_temp_c` (user-facing name) and `soc_temp_c` (source-oriented name); both contain the same sensor reading, not two separate measurements. It also exports `m2_temp_available`, `m2_temp_api_present`, `m2_temp_rc`, and, when available, `m2_temp_c` for the M.2 expansion drive.
+
+The M.2 temperature metric reads `sceKernelGetSocSensorTemperature(2, ...)`, the SoC sensor channel used by existing PS5 overlays for the M.2 NVMe expansion drive. Readings outside 20–130 °C or failed reads are treated as unavailable; when the channel exists but no usable drive reading is returned, the overlay displays `M.2 N/A` (or `SSD N/A` when the alternate label is selected). This is specifically the M.2 expansion slot, not the console internal storage or an external USB drive. The label can be changed with `m2_temp_label=ssd`; the default is `m2`.
 
 The PWR metric uses the optional sceKernelGetSocPowerConsumption kernel API. Its raw milliwatt lanes are aggregated and converted to watts; if the API is unavailable or returns no valid sample, the row is omitted. Horizontal mode places the compacted metrics on one line. It estimates the complete bar width, then aligns it left, centered, or right. Font size is reduced only when needed to fit within the screen margins.
 
+**Table layouts.** The grid and PC formats send rows made of cells separated by a tab character. A cell may begin with one style byte from `include/prefbar/overlay_style.h` (label, value, healthy, warning, critical, a category colour, or a large-number variant). The controller decides the style from the reading's health band, so the renderer never parses a value. The grid is a real column grid like the Control Center preview: labels share the first column, columns are shared between rows, and values are right-aligned in them, so a wide value in one row widens that column for the rows that share it. The PC card shares only the label column; the rest of each row is packed after it with one small gap, and every cell hugs its left edge, so a wide reading in one row cannot stretch the gaps of the others. Grid columns use a 0.70 em gap; the PC card uses 1.05 em between columns and 0.16 em between rows. The PC card is drawn with a second narrow panel as its accent edge; like the backdrop it is hidden before it is ever removed. Wire version 8 carries the layout and spacing as two extra bytes; the cell separator and style bytes survive receiver-side sanitizing only when the layout is a table.
+
+A horizontal bar (compact or classic) wraps onto a second line when it does not fit on one, and only shrinks its text when even two lines cannot hold every group. Wrap and font-fit decisions use reserved worst-case widths so groups do not jump lines or resize when a value changes; the text itself flows at its real width. Every reserved slot is sized for the reading's worst case, never for what it showed earlier, so there is no learning period and nothing to forget. The worst case comes from the text itself: the renderer pads each number to the digit count its unit can reach (two for a rate or percentage in compact/classic, three in grid/PC; four for MHz, five for MB, two for a temperature or frametime, three for W, two for G; the large PC FPS number reserves two) and keeps the width measured for that shape and font size. The PS5 UI font does not draw digits at the same width ("3200MHz" is about 5% wider than "2230MHz"), so the renderer measures the ten digit advances once from the console's own font with a hidden alpha-0 probe Label and builds each worst case from the widest real digit. `Label.Width` may describe the previous text for a frame; the renderer detects whether it is synchronous or lags and pairs each measurement with the text it belongs to (the current text when synchronous, the previous text when it lags). A reading past its limit (a three-digit temperature, a loading-screen frametime) gets its own template and slot instead of resizing the normal one. The limits live in `include/prefbar/reading_slots.hpp`. The large PC FPS number has its own width, so it never widens the label column the other rows share. The shared panel's properties (and the PC accent strip's) are re-sent about once a second, and each keeps its own colour when opacity is applied through the colour's alpha.
+
+Every reading in a compact row (`CPU: 45% | 62C | 3500MHz`) is drawn by its own PUI label. The renderer splits each row at ` | `, measures each reading through PUI (retargeting a lagging width to the current text with the measured digit advances), and flows the cells at their real width plus one space, so compact rows keep the Control Center preview's tight spacing. A value that grows or shrinks moves only what follows it in its row (or bar line); classic rows have nothing after a reading. The background panel is pinned: it only grows to fit the widest extent seen since the last rebuild, anchored to its corner (or centred with a centred bar), so it does not pulse as values change; a layout or configuration rebuild starts it again. It is a single widget created once per game scene and only shown, moved, or hidden afterwards; it is hidden before it is ever removed, because removing a widget does not erase it on every firmware. No panel exists before the first real configuration packet arrives, so `background_enabled=0` never flashes one. Width estimates stand in only until PUI reports a real width (or when it is unavailable), which keeps the readings close together. If the background does not appear, `/system_tmp/prefbar_shellui.log` lists which `Panel` and `Widget` background properties this firmware exposes (`background Panel property probe`) and whether their getters return values (`background Panel state`). The renderer also logs the digit-probe result (`digit probe em=... max=... mode=... ready=...`) and the first ~40 slot measurements (`slot cell=... measured=... live=... px=... mode=... reserved=...`).
+
 **Fan duty is not fan RPM.** The currently used fan API reports a Q10 duty value, converted to a percentage. The project does not claim that this API supplies tachometer RPM.
+
+**Optional fan target control.** The Control Center can leave the automatic fan target system-managed (the default) or request a target from 50–91 °C. PrefBar uses the PS5 automatic fan-controller interface at `/dev/icc_fan`: it reads the current autoservo configuration, changes only the target-temperature field, writes it, and reads it back to verify the result. A custom request is applied once when a new game session is confirmed; saving does not change an active game immediately. The implementation follows the interface used by [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus).
+
+System mode means PrefBar sends no fan-setting write. It does **not** restore an earlier custom target. Other payloads that write the same fan-controller setting can overwrite PrefBar's value, so configure only one fan-control owner at a time. Higher targets delay fan ramp-up and can increase console temperatures; leave the override disabled unless you have a clear reason to change it.
 
 The telemetry worker writes human-readable `status.txt` and key/value `status.kv` files under `/data/prefbar`. It also appends debug events to `debug.log`; optional diagnostic captures are written to `diag.txt`.
 
 ### 3. Telemetry and control protocol
 
-`include/prefbar/telemetry_wire.h` defines the C-compatible version-5 telemetry packet shared by the C telemetry worker and C++ renderer. The packet carries up to fourteen compacted text rows, font size, corner/position, text color, overlay visibility, text-shadow state, touchpad-toggle state, and horizontal layout. Horizontal spacing and alignment are encoded in the packet flags. The capacity accommodates twelve independent metrics plus two optional diagnostic rows.
+`include/prefbar/telemetry_wire.h` defines the C-compatible version-8 telemetry packet shared by the C telemetry worker and C++ renderer. The packet carries up to fifteen compacted text rows, font size, corner/position, text colour, overlay visibility, text-shadow state, touchpad-toggle state, layout (text, grid or PC), stacked-row spacing, background settings, and horizontal layout. Horizontal spacing and alignment are encoded in the packet flags. The capacity accommodates thirteen independent metrics plus two optional diagnostic rows.
 
 The controller sends telemetry to the renderer over UDP loopback on port `39028`. The renderer sends overlay-toggle events back to the controller over UDP loopback on port `39029`. These messages are local to the console; they are not sent over the network interface.
 
@@ -127,7 +140,7 @@ On first start, the telemetry worker creates this file if it does not already ex
 /data/prefbar/prefbar.conf
 ```
 
-It does not overwrite an existing file. On upgrade, PrefBar adds any missing options introduced by the new version while preserving existing entries and values. Migration preserves existing values and adds missing horizontal alignment, the new `overlay_format=compact` default, per-metric visibility settings, and `gpu_temp_label=gpu` when the label option is absent. In older configurations, the new switches inherit the former grouped values: `show_fps` seeds FPS, frametime, and 1% low; `show_cpu` seeds CPU usage and CPU temperature; `show_soc_temp` seeds GPU-temperature visibility (`show_gpu_temp`, retained as the current compatibility key for the SoC sensor 0 reading); and `show_memory` seeds RAM and VRAM. Existing clock, fan, and power switches are preserved. New horizontal alignment defaults to `center`. The new metric format defaults to `compact`; existing configurations receive that setting during migration, while `overlay_format=classic` restores the previous one-metric-per-row presentation. The controller reloads the file once when a new game session is confirmed; there is no continuous polling. A failed read keeps the last successfully loaded settings until the next game session.
+It does not overwrite an existing file. On upgrade, PrefBar adds any missing options introduced by the new version while preserving existing entries and values. Migration preserves existing values and adds missing horizontal alignment, the new `overlay_format=compact` default, `text_opacity=100`, `background_enabled=1` and `background_opacity=70`, per-metric visibility settings, `gpu_temp_label=gpu` when the label option is absent, and the enabled-by-default M.2 temperature metric with `m2_temp_label=m2`. In older configurations, the new switches inherit the former grouped values: `show_fps` seeds FPS, frametime, and 1% low; `show_cpu` seeds CPU usage and CPU temperature; `show_soc_temp` seeds GPU-temperature visibility (`show_gpu_temp`, retained as the current compatibility key for the SoC sensor 0 reading); and `show_memory` seeds RAM and VRAM. Existing clock, fan, and power switches are preserved. New horizontal alignment defaults to `center`. The new metric format defaults to `compact`; existing configurations receive that setting during migration, while `overlay_format=classic` restores the previous one-metric-per-row presentation. The controller reloads the file once when a new game session is confirmed; there is no continuous polling. A failed read keeps the last successfully loaded settings until the next game session.
 
 The parser reads simple `key=value` lines. Blank lines, comment lines beginning with `#` or `;`, and section labels such as `[overlay]` are ignored. Section labels are for readability only; keys are matched globally, not scoped to a section. Use each key once. Unknown keys and malformed/out-of-range values are ignored and the built-in default is used. Each reload reads one file snapshot, so settings from separate saves are not mixed.
 
@@ -136,21 +149,25 @@ All boolean values use `0` (off) or `1` (on).
 | Setting | Meaning | Accepted values / default |
 |---|---|---|
 | `notifications` | Master system-toast switch | `0` or `1`; default `1` |
-| `startup_notification` | Show the delayed startup attribution toast | `0` or `1`; default `1` |
+| `startup_notification` | Show the PrefBar attribution and Control Center startup-status toasts | `0` or `1`; default `1` |
 | `error_notifications` | Allow error toasts | `0` or `1`; default `1` |
 | `warning_notifications` | Allow warning toasts independently of other debug notifications; warnings are still written to `debug.log` when disabled | `0` or `1`; default `0` |
-| `debug_notifications` | Allow non-error, non-warning debug/milestone toasts | `0` or `1`; default `1` |
-| `debug_notify` | Maximum toast verbosity: `0` off, `1` errors, `2` warnings, `3` information/milestones, `4` trace | `0`–`4`; default `3` |
+| `debug_notifications` | Allow non-error, non-warning debug/milestone toasts | `0` or `1`; default `0` |
+| `debug_notify` | Maximum verbosity for regular event toasts: `0` off, `1` errors, `2` warnings, `3` information/milestones, `4` trace; startup toasts use `startup_notification` separately | `0`–`4`; default `1` |
 | `notify_sec` | Periodic performance-toast interval; zero disables periodic toasts | `0`–`3600` seconds; default `0` |
 | `overlay` | Show or hide the on-screen overlay | `0` or `1`; default `1` |
 | `text_color` | Overlay text color | `#RRGGBB`; default `#F2F2F2` |
+| `text_opacity` | Overlay text opacity; the text shadow remains controlled separately | `0`–`100` percent; default `100` |
+| `background_enabled` | Show one shared black background panel behind the overlay rows | `0` or `1`; default `1` |
+| `background_opacity` | Opacity of the shared black background panel; independent of text opacity | `0`–`100` percent; default `70` |
 | `text_shadow` | Draw a text shadow | `0` or `1`; default `1` |
 | `overlay_mode` | `0` compact layout, `1` extended diagnostic rows | `0` or `1`; default `0` |
 | `overlay_font` | Text font size in pixels | `10`–`96`; default `26` |
-| `overlay_corner` | Overlay anchor: `0` top-left, `2` bottom-left | `0` or `2`; default `0` |
+| `overlay_corner` | Overlay anchor: `0` top-left, `1` top-right, `2` bottom-left, `3` bottom-right | `0`–`3`; default `0` |
 | `overlay_x` | Horizontal margin in pixels | `0`–`1800`; default `24` |
 | `overlay_y` | Vertical margin in pixels | `0`–`1000`; default `24` |
-| `overlay_format` | Metric presentation: related metrics grouped into compact rows or one metric per row | `compact` or `classic`; default `compact` |
+| `overlay_format` | Metric presentation: grouped compact rows, one metric per row, aligned grid columns, or the colour-coded PC card | `compact`, `classic`, `grid` or `pc`; default `compact` |
+| `overlay_spacing` | Distance between stacked rows | `tight`, `normal` or `loose`; default `tight` |
 | `overlay_horizontal` | Render metric rows as one horizontal bar | `0` or `1`; default `0` |
 | `overlay_horizontal_spacing` | Gap between metrics in horizontal mode | `short`, `medium`, or `long`; default `medium` |
 | `overlay_horizontal_align` | Horizontal bar alignment | `left`, `center`, or `right`; default `center` |
@@ -168,9 +185,13 @@ All boolean values use `0` (off) or `1` (on).
 | `show_ram` | Show RAM usage | `0` or `1`; default `1` |
 | `show_vram` | Show VRAM usage | `0` or `1`; default `1` |
 | `show_power` | Show SoC APU power in watts when available | `0` or `1`; default `1` |
+| `show_m2_temp` | Show M.2 NVMe expansion-drive temperature when the sensor channel is available | `0` or `1`; default `1` |
+| `m2_temp_label` | Label the channel-2 expansion-drive temperature reading | `m2` or `ssd`; default `m2` |
 | `touchpad_toggle` | Enable triple-click overlay visibility control | `0` or `1`; default `1` |
 | `diag` | Enable diagnostic captures | `0` or `1`; default `0` in the embedded PS5 build |
 | `poll_us` | Telemetry polling interval in microseconds | `500`–`20000`; default `2000` |
+
+For vertical overlays, top-right and bottom-right align each populated row to the right screen margin. Horizontal bars continue to use `overlay_horizontal_align` for left, center, or right placement; `overlay_corner` selects their top or bottom edge.
 
 Legacy keys `show_cpu`, `show_soc_temp`, and `show_memory` are read during migration to seed the new independent switches. `gpu_temp_label` is added as `gpu` to existing configurations that do not already define it. Set it to `soc` to use the previous SoC label.
 
@@ -184,16 +205,20 @@ notifications=1
 startup_notification=1
 error_notifications=1
 warning_notifications=0
-debug_notifications=1
-debug_notify=3
+debug_notifications=0
+debug_notify=1
 notify_sec=0
 
 [overlay]
 overlay=1
 text_color=#F2F2F2
+text_opacity=100
+background_enabled=1
+background_opacity=70
 text_shadow=1
 overlay_mode=0
 overlay_font=26
+# 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right
 overlay_corner=0
 overlay_x=24
 overlay_y=24
@@ -244,13 +269,59 @@ The controller starts the native HTTP server from `web/backend/web_server.cpp`. 
 | GET | `/api/v1/status` | Current `status.kv` telemetry snapshot |
 | GET | `/api/v1/diagnostics` | Bounded snapshots of `boot.log`, `controller.log`, `debug.log`, and `diag.txt`; an oversized log is reported unavailable rather than truncated |
 
-The Control Center loads the saved INI when opened. Its Save action sends the complete generated INI document using `PUT /api/v1/config`; when the page is hosted somewhere without the PrefBar API, the action falls back to downloading `prefbar.conf`. The server rejects duplicate, missing, unknown, malformed, and out-of-range settings. A successful write uses a temporary file, flushes it, and renames it over the existing configuration.
+The Control Center loads the saved INI when opened. Its Save action sends the complete generated INI document using `PUT /api/v1/config`; when the page is hosted somewhere without the PrefBar API, the action falls back to downloading `prefbar.conf`. The server rejects duplicate, missing, unknown, malformed, and out-of-range settings. A successful write uses a temporary file, flushes it, and renames it over the existing configuration. The bottom bar also provides **Terminate PrefBar**, which requests sampler shutdown, sends a final packet that hides the ShellUI overlay, waits for the sampler acknowledgement, and then exits the controller process.
 
 Saving does not force a live telemetry reload. The telemetry worker reads the new configuration when it confirms the next game session, matching the existing runtime configuration lifecycle.
 
 ### Network access
 
-The server binds to all IPv4 interfaces and does not restrict client addresses or require authentication. Any device that can reach the PS5 on port 8998 can open the Control Center, read status/diagnostics, and change PrefBar settings. Keep this in mind when choosing the network the console is connected to.
+The server binds to all IPv4 interfaces and does not restrict client addresses or require authentication. Any device that can reach the PS5 on port 8998 can open the Control Center, read status/diagnostics, change PrefBar settings, or send a direct JSON request to terminate the payload. The shutdown endpoint requires `POST /api/v1/shutdown` with `Content-Type: application/json`; it does not enable browser cross-origin access, but this is not authentication and does not stop direct HTTP clients. Keep PrefBar on a trusted network.
+
+### PS5 Media shortcut
+
+When the Web Control Center is enabled, PrefBar also registers a Media-category shortcut named **PrefBar** in the PS5 interface. This is a shortcut to the local Control Center, not a second PrefBar payload, a native application package, or a payload loader. It does not start the PrefBar controller by itself.
+
+#### Build-time assets
+
+The launcher integration is part of the `PREFBAR_ENABLE_WEB` CMake option. With this option enabled, the PS5 build:
+
+1. Sets the shortcut Title ID to `PREF00001` and uses the Control Center's HTTP port, `8998`.
+2. Configures `web/backend/launcher/param.json.in` into a generated `param.json`. Its localized display name is `PrefBar`, and its deep link is `http://127.0.0.1:8998/`.
+3. Runs `scripts/tools/prepare_launcher_icon.py` on `Docs/logo.png` to create the square `icon0.png` launcher asset (512 × 512).
+4. Embeds the Control Center page, generated `param.json`, and icon PNG into generated C++ source using `scripts/tools/embed_binary.py`. Those generated sources are linked into the controller payload together with `web/backend/app_launcher.cpp`.
+
+No separate launcher asset files need to be copied to the console. If `PREFBAR_ENABLE_WEB=OFF`, CMake omits the HTTP server and app-launcher sources, their generated assets, and the AppInstUtil link dependency; the Media shortcut is therefore not installed by that build.
+
+#### Registration at runtime
+
+The controller attempts to start the Control Center HTTP server before starting the embedded telemetry worker. After a successful server start, it calls `prefbar::launcher::request_install()`. The controller also requests installation when the server is recovered by its retry/watchdog path.
+
+The request is asynchronous: `request_install()` starts a detached worker and returns to the controller. Atomic state prevents concurrent installer workers and avoids repeating work once the shortcut is registered. The worker makes up to three attempts, waiting 1.5 seconds between retryable failures. If those attempts are exhausted, a later Control Center restart/recovery can request installation again.
+
+The installer prepares the following files:
+
+- `/user/app/PREF00001/sce_sys/param.json` — PS5 shortcut metadata, including its display name and deep link.
+- `/user/app/PREF00001/sce_sys/icon0.png` — the PrefBar shortcut icon.
+- `/data/prefbar/launcher.owner` — ownership marker identifying this directory as PrefBar's launcher entry.
+- `/data/prefbar/launcher.installed` — completion marker written after successful registration.
+
+Before writing, it checks the Title ID directory and any existing metadata. It verifies the embedded assets against the files on disk, uses temporary files and rename for asset replacement, and refuses to overwrite a conflicting entry or unexpected file type. In particular, if `PREF00001` is already occupied by a different app or contains assets that do not match PrefBar's owned entry, installation is stopped rather than replacing them.
+
+After the metadata and icon have been written and verified, the installer initializes `SceAppInstUtil`. It uses the Title-Directory registration routine when it can resolve it from `libSceAppInstUtil.sprx`; otherwise it falls back to `sceAppInstUtilAppInstallAll`. It then terminates the AppInstUtil session and records successful registration. Registration failures are logged and retried; a Title ID conflict is treated as a hard stop.
+
+#### What happens when the shortcut is selected
+
+The shortcut's deep link is `http://127.0.0.1:8998/`. Selecting it opens the Control Center served locally by the running PrefBar controller. Because the address is loopback, the shortcut does not point to a remote website.
+
+The PrefBar payload must already be loaded and its HTTP server must be listening for the shortcut to reach the Control Center. If the controller is not running, the shortcut cannot start it; the local endpoint will not be available. Load the combined PrefBar payload first, then use the Media shortcut to open its Control Center.
+
+Useful installer events are written to `debug.log`:
+
+- `launcher.ready` — shortcut registration completed, including the Title ID, port, and registration path used.
+- `launcher.retry.exhausted` — registration could not complete within the current attempt sequence.
+- `launcher.aborted` — registration stopped because the Title ID is already occupied.
+
+The shortcut and Control Center share the same port setting. Keep the `PREFBAR_LAUNCHER_PORT` CMake value aligned with `prefbar::web::kDefaultPort`; the source includes a compile-time assertion to catch a mismatch.
 
 
 ## Diagnostics and hook-probe logs
@@ -283,6 +354,6 @@ This instrumentation improves diagnosis; it is not itself a fix for firmware-spe
 
 ## Provenance
 
-PrefBar has its own controller organization, telemetry packet, telemetry worker integration, and current overlay data path. Some low-level PS5 integration, loader, and renderer code remains derived from earlier GPL-licensed projects. Bundling the required source means a separate checkout is not needed to build PrefBar; it does not make that code a clean-room rewrite.
+PrefBar has its own controller organization, telemetry packet, telemetry worker integration, and current overlay data path. Some low-level PS5 integration, loader, and renderer code remains derived from earlier GPL-licensed projects.
 
-In particular, `src/ps5/stable_elfldr_bridge.c` includes the bundled `src/ps5/compat/elfldr.c` implementation and uses its loader definitions/helper functions, including `elfldr_payload_args()`. The legacy ELF-loader source is therefore still present in the build; documentation should not describe it as removed. See [CREDITS.md](CREDITS.md) for project attribution and the retained file-level copyright/SPDX notices for source provenance.
+See [CREDITS.md](CREDITS.md) for project attribution and the retained file-level copyright/SPDX notices for source provenance.
