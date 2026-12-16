@@ -8,9 +8,10 @@
   <a href="https://github.com/X1NONs/PrefBar/releases"><img src="https://img.shields.io/github/v/release/X1NONs/PrefBar?style=for-the-badge&label=release&color=007BFF" alt="Latest release"></a>
 </p>
 
+💙 [Support PrefBar](#support)
+
 **Version 0.4.0**
 (**Active Development:** PrefBar ships almost weekly on weekends. New features, firmware fixes, and optimizations land constantly. Check the Releases tab to stay current)
-
 
 A standalone on-screen performance overlay for jailbroken PlayStation 5 consoles. PrefBar displays live performance and system telemetry directly over your games.
 
@@ -181,6 +182,8 @@ For architecture details, runtime behavior, and configuration internals, see [HO
 ## Support
 
 PrefBar is free software under GPL-3.0 and will stay free. If it's useful to you, voluntary tips are appreciated, no strings attached.
+
+Your donations help me dedicate more time and resources to developing and maintaining PrefBar, improving existing features, and exploring new ideas. no matter the size, is genuinely appreciated. 💙
 
 | Network | Address |
 |---|---|
