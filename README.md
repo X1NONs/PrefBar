@@ -65,9 +65,11 @@ PrefBar is available in the official Payload Manager repository.
 2. Start a game. PrefBar waits for the game and ShellUI to be ready; allow a few seconds for initialization. The vertical layout normally appears at the top-left; horizontal mode is centered across the screen by default.
 3. Triple-click the DualSense touchpad to toggle the overlay on or off. It is enabled by default.
 
-> **Security note:** The Web Control Center has no authentication and listens on all IPv4 interfaces.
+> **Security note:** The Web Control Center has no authentication and listens on all IPv4 interfaces. Keep your PS5 on a trusted network.
 
 PrefBar automatically registers its **PS5 app** entry after the Control Center starts; it may take a moment to appear. The app opens the Control Center provided by the already running payload it does not load PrefBar itself.
+
+The Web Control Center is embedded in the payload and starts with PrefBar when web support is enabled. If you build PrefBar with the Web Control Center disabled, use the manual configuration method below instead.
 
 ## Compatibility
 
