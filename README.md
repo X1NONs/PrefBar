@@ -10,6 +10,8 @@
 
 💙 [Support PrefBar](#support)
 
+> 💡 **Fun fact:** PrefBar has more than **287,808,376,661,480,885,519,941,632** possible overlay customization combinations!
+
 **Version 0.4.0**
 (**Active Development:** PrefBar ships almost weekly on weekends. New features, firmware fixes, and optimizations land constantly. Check the Releases tab to stay current)
 
