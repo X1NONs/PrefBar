@@ -56,6 +56,7 @@ enum class ShellUiHookAckPhase : std::uint8_t {
  * Issue #29: on SDK 0x07000044 the patch verified, but ShellUI changed PID
  * before the renderer came online. Keep the 7.00 family on the existing
  * main-thread-guard fallback until the detour is validated on that firmware.
+ * FW 14.xx also stays on the main-thread guard until the detour is validated.
  */
 inline ShellUiHookBackend shellui_hook_backend(
     std::uint32_t sdk, bool eta_chain) noexcept {
@@ -66,6 +67,12 @@ inline ShellUiHookBackend shellui_hook_backend(
         (family >= 0x11000000U && family <= 0x13ff0000U))
         return ShellUiHookBackend::Mdbg;
     return ShellUiHookBackend::Unsupported;
+}
+
+/* FW 14.00-14.23. */
+inline bool shellui_is_fw14(std::uint32_t sdk) noexcept {
+    const std::uint32_t family = sdk & 0xffff0000U;
+    return family >= 0x14000000U && family <= 0x14230000U;
 }
 
 /*
@@ -81,7 +88,8 @@ inline ShellUiHookBackend shellui_main_thread_guard_backend(
     if ((family >= 0x01000000U && family <= 0x08200000U) ||
         (family >= 0x09000000U && family < 0x0a000000U) ||
         family == 0x10010000U ||
-        (family >= 0x11000000U && family <= 0x13ff0000U))
+        (family >= 0x11000000U && family <= 0x13ff0000U) ||
+        shellui_is_fw14(sdk))
         return ShellUiHookBackend::Mdbg;
     if ((family >= 0x08300000U && family < 0x09000000U) ||
         (family > 0x09000000U && family < 0x09600000U) ||
@@ -282,7 +290,8 @@ inline ShellUiHookBackend shellui_hook_probe_backend(
     if ((family >= 0x01000000U && family <= 0x08200000U) ||
         (family >= 0x09000000U && family < 0x0a000000U) ||
         family == 0x10010000U ||
-        (family >= 0x11000000U && family <= 0x13ff0000U))
+        (family >= 0x11000000U && family <= 0x13ff0000U) ||
+        shellui_is_fw14(sdk))
         return ShellUiHookBackend::Mdbg;
     if (family >= 0x08300000U && family <= 0x13ff0000U)
         return ShellUiHookBackend::PtraceIo;
