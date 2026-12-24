@@ -12,7 +12,7 @@
 
 > 💡 **Fun fact:** PrefBar has more than **287,808,376,661,480,885,519,941,632** possible overlay customization combinations!
 
-**Version 0.4.0**
+**Version 0.4.1**
 (**Active Development:** PrefBar ships almost weekly on weekends. New features, firmware fixes, and optimizations land constantly. Check the Releases tab to stay current)
 
 A standalone on-screen performance overlay for jailbroken PlayStation 5 consoles. PrefBar displays live performance and system telemetry directly over your games.
@@ -59,7 +59,7 @@ PrefBar is available in the official Payload Manager repository.
 
 ### Manual Installation
 
-1. Download `Prefbar_V0.4.0.elf` from [GitHub Releases](https://github.com/X1NONs/PrefBar/releases/tag/v0.4.0).
+1. Download `Prefbar_V0.4.1.elf` from [GitHub Releases](https://github.com/X1NONs/PrefBar/releases/tag/v0.4.1).
 2. Load the payload ELF on your jailbroken PS5 using your usual payload loader.
 
 ## How to use it
