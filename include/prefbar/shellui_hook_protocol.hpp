@@ -69,6 +69,17 @@ inline ShellUiHookBackend shellui_hook_backend(
 }
 
 /*
+ * FW 10.xx: ptrace PT_IO cannot read or write ShellUI's JIT-backed code pages
+ * (EFAULT), the same behaviour FW 10.01 already needed MDBG for. Reports on
+ * 10.00, 10.40 and 10.60 (issues #34, #58) show read_raw_rc=14 on probe and
+ * write_rc=14 on the guard write, so the whole 10.xx family is routed through
+ * MDBG (with the RWX/RX page toggle in the hook controller) instead of PT_IO.
+ */
+inline constexpr bool shellui_is_fw10_family(std::uint32_t family) noexcept {
+    return family >= 0x10000000U && family < 0x11000000U;
+}
+
+/*
  * The background-PUI path does not replace Application.Update. It temporarily
  * changes the first byte of Diagnostics.CheckRunningOnMainThread to RET while
  * ShellUI is stopped. The backend table below selects MDBG or ptrace I/O for
@@ -80,7 +91,7 @@ inline ShellUiHookBackend shellui_main_thread_guard_backend(
 
     if ((family >= 0x01000000U && family <= 0x08200000U) ||
         (family >= 0x09000000U && family < 0x0a000000U) ||
-        family == 0x10010000U ||
+        shellui_is_fw10_family(family) ||
         (family >= 0x11000000U && family <= 0x13ff0000U))
         return ShellUiHookBackend::Mdbg;
     if ((family >= 0x08300000U && family < 0x09000000U) ||
@@ -281,7 +292,7 @@ inline ShellUiHookBackend shellui_hook_probe_backend(
     const std::uint32_t family = sdk & 0xffff0000U;
     if ((family >= 0x01000000U && family <= 0x08200000U) ||
         (family >= 0x09000000U && family < 0x0a000000U) ||
-        family == 0x10010000U ||
+        shellui_is_fw10_family(family) ||
         (family >= 0x11000000U && family <= 0x13ff0000U))
         return ShellUiHookBackend::Mdbg;
     if (family >= 0x08300000U && family <= 0x13ff0000U)

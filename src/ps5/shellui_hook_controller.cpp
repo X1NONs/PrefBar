@@ -162,7 +162,7 @@ ShellUiHookPollResult poll_and_apply_shellui_hook(
     const bool fw_needs_mprotect =
         ((firmware_family >= 0x09000000U &&
           firmware_family < 0x0a000000U) ||
-         firmware_family == 0x10010000U || high_family) &&
+         shellui_is_fw10_family(firmware_family) || high_family) &&
         backend == ShellUiHookBackend::Mdbg;
 
     report.backend = fw_needs_mprotect
