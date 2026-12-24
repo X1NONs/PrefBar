@@ -85,6 +85,28 @@ int main() {
         assert(shellui_hook_probe_backend(sdk) == ShellUiHookBackend::Mdbg);
     }
 
+    /* FW 14.xx uses the main-thread guard. The detour is not validated there. */
+    for (const std::uint32_t sdk : {0x14000000U, 0x14000009U, 0x14100000U,
+                                   0x14200000U, 0x14220000U, 0x14230000U}) {
+        assert(prefbar::shellui_hook_backend(sdk, false) ==
+               ShellUiHookBackend::Unsupported);
+        assert(prefbar::shellui_hook_backend(sdk, true) ==
+               ShellUiHookBackend::Unsupported);
+        assert(prefbar::shellui_main_thread_guard_backend(sdk) ==
+               ShellUiHookBackend::Mdbg);
+        assert(shellui_hook_probe_backend(sdk) == ShellUiHookBackend::Mdbg);
+    }
+
+    /* Newer firmware stays blocked. */
+    for (const std::uint32_t sdk : {0x14240000U, 0x15000000U}) {
+        assert(prefbar::shellui_hook_backend(sdk, false) ==
+               ShellUiHookBackend::Unsupported);
+        assert(prefbar::shellui_main_thread_guard_backend(sdk) ==
+               ShellUiHookBackend::Unsupported);
+        assert(shellui_hook_probe_backend(sdk) ==
+               ShellUiHookBackend::Unsupported);
+    }
+
     /* Firmware that already used the detour keeps it. */
     for (const std::uint32_t sdk : {0x07600000U, 0x08200000U,
                                    0x11600000U, 0x12000000U, 0x13400000U}) {
