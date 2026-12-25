@@ -57,6 +57,8 @@ if(PREFBAR_BUILD_PS5)
         -Wl,-Bsymbolic
         -Wl,-e,elf_main
         -Wl,-soname,libPrefBar_ShellUI.so
+        # Mono and pad symbols are resolved inside ShellUI; LLVM 20+ rejects them.
+        -Wl,--unresolved-symbols=ignore-all
         -Wl,-z,now
         -Wl,--hash-style=sysv
     )
