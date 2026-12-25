@@ -84,12 +84,20 @@ int main() {
 
     /* FW 14.xx uses the main-thread guard. The detour is not validated there. */
     for (const std::uint32_t sdk : {0x14000000U, 0x14000009U, 0x14100000U,
-                                   0x14200000U, 0x14220000U, 0x14230000U,
-                                   0x14400000U, 0x14420000U, 0x14420009U}) {
+                                   0x14200000U, 0x14220000U, 0x14230000U, 0x14400000U}) {
         assert(prefbar::shellui_hook_backend(sdk, false) ==
                ShellUiHookBackend::Unsupported);
         assert(prefbar::shellui_hook_backend(sdk, true) ==
                ShellUiHookBackend::Unsupported);
+        assert(prefbar::shellui_main_thread_guard_backend(sdk) ==
+               ShellUiHookBackend::Mdbg);
+        assert(shellui_hook_probe_backend(sdk) == ShellUiHookBackend::Mdbg);
+    }
+
+    /* FW 14.42 draws from Application.Update, with the guard as fallback. */
+    for (const std::uint32_t sdk : {0x14420000U, 0x14420001U}) {
+        assert(prefbar::shellui_hook_backend(sdk, false) ==
+               ShellUiHookBackend::Mdbg);
         assert(prefbar::shellui_main_thread_guard_backend(sdk) ==
                ShellUiHookBackend::Mdbg);
         assert(shellui_hook_probe_backend(sdk) == ShellUiHookBackend::Mdbg);
