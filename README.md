@@ -91,7 +91,8 @@ PrefBar is designed to be a universal payload for jailbroken PS5 consoles. Howev
 | **11.XX**      | ✅ Supported
 | **12.XX**      | ✅ Supported
 | **13.XX**      | ✅ Supported
-| **14.XX**      | 🟡 Unverified or might not work
+| **14.42**      | 🟡 Overlay works in a short test (PS5 Pro)
+| **Other 14.XX** | 🟡 Unverified or might not work
 
 please [open an issue](https://github.com/X1NONs/PrefBar/issues) with your result so this table can be updated.
 

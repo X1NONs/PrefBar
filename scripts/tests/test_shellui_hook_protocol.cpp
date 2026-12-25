@@ -28,11 +28,7 @@ int main() {
                ShellUiHookBackend::Mdbg);
     }
 
-    assert(shellui_hook_probe_backend(0x10010000U) == ShellUiHookBackend::Mdbg);
-    assert(prefbar::shellui_main_thread_guard_backend(0x10010000U) ==
-           ShellUiHookBackend::Mdbg);
-
-    for (const std::uint32_t sdk : {0x08300000U, 0x10000000U}) {
+    for (const std::uint32_t sdk : {0x08300000U}) {
         assert(shellui_hook_probe_backend(sdk) == ShellUiHookBackend::PtraceIo);
         assert(shellui_hook_read_needs_mdbg_fallback(
             ShellUiHookBackend::PtraceIo, true, EFAULT, 0));
@@ -50,14 +46,15 @@ int main() {
             ShellUiHookBackend::PtraceIo, true, -1, 0));
     }
 
-    /* Issue #34: FW 10.60 fails the PT_IO read but succeeds with MDBG. */
-    constexpr std::uint32_t kFirmware1060 = 0x10600006U;
-    const auto firmware1060_backend = shellui_hook_probe_backend(kFirmware1060);
-    assert(firmware1060_backend == ShellUiHookBackend::PtraceIo);
-    assert(prefbar::shellui_main_thread_guard_backend(kFirmware1060) ==
-           ShellUiHookBackend::PtraceIo);
-    assert(shellui_hook_read_needs_mdbg_fallback(
-        firmware1060_backend, true, EFAULT, 0));
+    /* Issues #34/#58: FW 10.xx PT_IO reads/writes fail with EFAULT, so the
+     * whole 10.xx family is routed through MDBG directly. */
+    for (const std::uint32_t sdk : {0x10000000U, 0x10010000U, 0x10600006U}) {
+        assert(shellui_hook_probe_backend(sdk) == ShellUiHookBackend::Mdbg);
+        assert(prefbar::shellui_main_thread_guard_backend(sdk) ==
+               ShellUiHookBackend::Mdbg);
+        assert(!shellui_hook_read_needs_mdbg_fallback(
+            ShellUiHookBackend::Mdbg, true, EFAULT, 0));
+    }
 
     /* Issue #17: no Application.Update detour below FW 7.00. The one-byte
      * main-thread guard must stay available there as the fallback. */
@@ -87,7 +84,8 @@ int main() {
 
     /* FW 14.xx uses the main-thread guard. The detour is not validated there. */
     for (const std::uint32_t sdk : {0x14000000U, 0x14000009U, 0x14100000U,
-                                   0x14200000U, 0x14220000U, 0x14230000U}) {
+                                   0x14200000U, 0x14220000U, 0x14230000U,
+                                   0x14400000U, 0x14420000U, 0x14420009U}) {
         assert(prefbar::shellui_hook_backend(sdk, false) ==
                ShellUiHookBackend::Unsupported);
         assert(prefbar::shellui_hook_backend(sdk, true) ==
@@ -98,7 +96,7 @@ int main() {
     }
 
     /* Newer firmware stays blocked. */
-    for (const std::uint32_t sdk : {0x14240000U, 0x15000000U}) {
+    for (const std::uint32_t sdk : {0x14430000U, 0x15000000U}) {
         assert(prefbar::shellui_hook_backend(sdk, false) ==
                ShellUiHookBackend::Unsupported);
         assert(prefbar::shellui_main_thread_guard_backend(sdk) ==
