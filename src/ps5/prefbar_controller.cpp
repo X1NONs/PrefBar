@@ -154,7 +154,7 @@ void write_startup_record(
 
     std::fprintf(
         fp,
-        "PrefBar V0.4.1 controller\n"
+        "PrefBar V0.4.2 controller\n"
         "Mode=%s\n"
         "Startup web_rc=%d telemetry_rc=%d http_port=%u\n"
         "Game gate=%u consecutive samples; ShellUI gate=%u consecutive samples; "

@@ -1,6 +1,6 @@
 # Building PrefBar
 
-This document describes the build workflow for the current 0.4.1 source tree. The PS5 Payload SDK is installed separately from the repository. PrefBar does not vendor or download the SDK during the build; the compatibility sources needed by the project are already present in the source tree.
+This document describes the build workflow for the current 0.4.2 source tree. The PS5 Payload SDK is installed separately from the repository. PrefBar does not vendor or download the SDK during the build; the compatibility sources needed by the project are already present in the source tree.
 
 ## Requirements
 
@@ -45,13 +45,13 @@ With `PREFBAR_ENABLE_WEB=OFF`, the page asset, HTTP server, Media shortcut insta
 The release payload is:
 
 ```text
-dist/Prefbar_V0.4.1.elf
+dist/Prefbar_V0.4.2.elf
 ```
 
 The renderer and controller ELFs under `build-ps5/` are intermediate artifacts:
 
-- `build-ps5/PrefBar_ShellUI_v0.4.1.elf` — intermediate ShellUI renderer.
-- `build-ps5/PrefBar_controller_v0.4.1.elf` — controller containing the embedded renderer and, when enabled, the Web Control Center and Media shortcut integration.
+- `build-ps5/PrefBar_ShellUI_v0.4.2.elf` — intermediate ShellUI renderer.
+- `build-ps5/PrefBar_controller_v0.4.2.elf` — controller containing the embedded renderer and, when enabled, the Web Control Center and Media shortcut integration.
 
 The combined payload is the file intended for release distribution. Do not commit generated build outputs or release binaries to the source repository; publish the final payload through GitHub Releases.
 

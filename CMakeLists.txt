@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 cmake_minimum_required(VERSION 3.20)
-project(PrefBar VERSION 0.4.1 LANGUAGES C CXX)
+project(PrefBar VERSION 0.4.2 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -29,7 +29,7 @@ if(PREFBAR_BUILD_PS5)
         src/ps5/shellui_payload/prefbar_shellui_entry.cpp
     )
     set_target_properties(prefbar_shellui PROPERTIES
-        OUTPUT_NAME "PrefBar_ShellUI_v0.4.1"
+        OUTPUT_NAME "PrefBar_ShellUI_v0.4.2"
         PREFIX ""
         SUFFIX ".elf"
         NO_SONAME TRUE
@@ -181,7 +181,7 @@ if(PREFBAR_BUILD_PS5)
         )
     endif()
     set_target_properties(prefbar_controller PROPERTIES
-        OUTPUT_NAME "PrefBar_controller_v0.4.1.elf"
+        OUTPUT_NAME "PrefBar_controller_v0.4.2.elf"
     )
     target_include_directories(prefbar_controller PRIVATE
         include
