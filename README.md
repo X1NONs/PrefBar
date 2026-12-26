@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/X1NONs/PrefBar/releases"><img src="https://img.shields.io/github/downloads/X1NONs/PrefBar/total?style=for-the-badge&color=007BFF" alt="GitHub downloads"></a>
-  <img src="https://img.shields.io/badge/FW-4.00%E2%80%9313.60-007BFF?style=for-the-badge" alt="Firmware 4.00–13.60">
+  <img src="https://img.shields.io/badge/FW-4.00%E2%80%9313.60-007BFF?style=for-the-badge" alt="Firmware 4.00–14.42">
   <a href="https://github.com/X1NONs/PrefBar/releases"><img src="https://img.shields.io/github/v/release/X1NONs/PrefBar?style=for-the-badge&label=release&color=007BFF" alt="Latest release"></a>
 </p>
 
