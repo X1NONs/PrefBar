@@ -2607,14 +2607,19 @@ void prefbar_draw_text() {
         if (show_background) {
             const float kBackgroundPaddingX = card_pad_x;
             const float kBackgroundPaddingY = card_pad_y;
+            /* PUI anchors glyphs to the bottom of the line box, so a line box
+             * is not a glyph box. Pad the backdrop from the ink box so the
+             * space above and below the text reads symmetrically. */
+            const prefbar::InkBox ink =
+                prefbar::ink_box(top, bottom, static_cast<float>(effective_font));
             panel_x = left > kBackgroundPaddingX
                 ? left - kBackgroundPaddingX : 0.0f;
-            panel_y = top > kBackgroundPaddingY
-                ? top - kBackgroundPaddingY : 0.0f;
+            panel_y = ink.top > kBackgroundPaddingY
+                ? ink.top - kBackgroundPaddingY : 0.0f;
             const float panel_right = right + kBackgroundPaddingX < screen_width
                 ? right + kBackgroundPaddingX : screen_width;
-            const float panel_bottom = bottom + kBackgroundPaddingY < screen_height
-                ? bottom + kBackgroundPaddingY : screen_height;
+            const float panel_bottom = ink.bottom + kBackgroundPaddingY < screen_height
+                ? ink.bottom + kBackgroundPaddingY : screen_height;
             panel_w = panel_right > panel_x ? panel_right - panel_x : 1.0f;
             panel_h = panel_bottom > panel_y ? panel_bottom - panel_y : 1.0f;
         }
