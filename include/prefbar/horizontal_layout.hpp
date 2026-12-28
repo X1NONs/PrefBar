@@ -291,6 +291,27 @@ inline float right_aligned_slot_x(
     return std::isfinite(x) && x > margin_x ? x : margin_x;
 }
 
+/* Vertical glyph box inside a PUI line box.
+ *
+ * PUI anchors glyphs at the baseline near the bottom of the line box: with the
+ * 1.04 em pitch the empty space sits above the ink and glyph bottoms overshoot
+ * the box by a hair. Measured on 3840x2160 ShellUI captures (font 26 logical,
+ * 52 device px): ink top = line top + 0.376 em, ink bottom = line bottom +
+ * 0.027 em. Padding a backdrop from the line box therefore leaves the text
+ * visually low; pad it from the ink box instead.
+ */
+constexpr float kInkTopEm = 0.376f;
+constexpr float kInkBottomEm = 0.027f;
+
+struct InkBox {
+    float top;
+    float bottom;
+};
+
+inline InkBox ink_box(float line_top, float line_bottom, float font_px) noexcept {
+    return {line_top + font_px * kInkTopEm, line_bottom + font_px * kInkBottomEm};
+}
+
 } // namespace prefbar
 
 #endif // PREFBAR_HORIZONTAL_LAYOUT_HPP

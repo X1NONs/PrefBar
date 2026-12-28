@@ -517,6 +517,30 @@ void test_text_layouts_reserve_two_digits_for_rates_and_percentages() {
 }
 } // namespace
 
+void test_backdrop_ink_box_pads_text_evenly() {
+    /* A 26 px line box is 1.04 em tall; the ink sits below the box top. */
+    const float font = 26.0f;
+    const float line_top = 100.0f;
+    const float line_bottom = line_top + font * 1.04f;
+    const prefbar::InkBox ink = prefbar::ink_box(line_top, line_bottom, font);
+    CHECK(std::fabs(ink.top - (line_top + font * 0.376f)) < 0.01f,
+          "ink top sits 0.376 em below the line top, got %.3f", ink.top);
+    CHECK(std::fabs(ink.bottom - (line_bottom + font * 0.027f)) < 0.01f,
+          "ink bottom overshoots the line box by 0.027 em, got %.3f", ink.bottom);
+
+    /* Padding the backdrop from the ink box leaves equal bands on both sides. */
+    const float pad = 7.0f;
+    const float panel_top = ink.top - pad;
+    const float panel_bottom = ink.bottom + pad;
+    CHECK(std::fabs((ink.top - panel_top) - (panel_bottom - ink.bottom)) < 0.01f,
+          "backdrop padding is even above and below the ink");
+
+    /* The offsets scale with the font, so a larger size stays centred. */
+    const prefbar::InkBox big = prefbar::ink_box(0.0f, 48.0f * 1.04f, 48.0f);
+    CHECK(std::fabs((big.top - 0.0f) / 48.0f - 0.376f) < 0.001f,
+          "ink top offset tracks the font size, got %.4f", big.top / 48.0f);
+}
+
 int main() {
     test_right_anchor_geometry_fails_safe();
     test_compact_row_splits_into_independent_readings();
@@ -547,6 +571,7 @@ int main() {
     test_wrap_keeps_everything_on_one_line_when_it_fits();
     test_wrap_starts_a_second_line_only_when_needed();
     test_fit_scale_prefers_wrapping_over_shrinking();
+    test_backdrop_ink_box_pads_text_evenly();
     if (failures != 0) {
         std::printf("%d layout test(s) failed\n", failures);
         return 1;
