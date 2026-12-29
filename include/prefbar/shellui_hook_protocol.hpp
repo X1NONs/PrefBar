@@ -56,9 +56,10 @@ enum class ShellUiHookAckPhase : std::uint8_t {
  * Issue #29: on SDK 0x07000044 the patch verified, but ShellUI changed PID
  * before the renderer came online. Keep the 7.00 family on the existing
  * main-thread-guard fallback until the detour is validated on that firmware.
- * FW 14.42 uses the detour: the main-thread guard draws from a second thread and
- * raced PUI's tree traversal there ("Invalid traverse counter", ShellUI crash).
- * Other 14.xx firmware stays on the guard until the detour is validated.
+ * FW 14.00-14.42 use the detour: the main-thread guard draws from a second
+ * thread and can race PUI's tree traversal ("Invalid traverse counter", ShellUI
+ * crash; see issues #64 and #65). The guard remains the fallback if the detour
+ * cannot be installed. Only 14.42 has a hardware report for the detour so far.
  */
 inline ShellUiHookBackend shellui_hook_backend(
     std::uint32_t sdk, bool eta_chain) noexcept {
@@ -67,7 +68,7 @@ inline ShellUiHookBackend shellui_hook_backend(
     if ((family >= 0x07600000U && family <= 0x08200000U) ||
         (family >= 0x09000000U && family < 0x0a000000U) ||
         (family >= 0x11000000U && family <= 0x13ff0000U) ||
-        family == 0x14420000U)
+        (family >= 0x14000000U && family <= 0x14420000U))
         return ShellUiHookBackend::Mdbg;
     return ShellUiHookBackend::Unsupported;
 }
